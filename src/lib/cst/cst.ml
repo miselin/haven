@@ -208,13 +208,11 @@ and block_item_desc =
   | BlockExpression of expression
 
 and block_item = block_item_desc node
-and compile_assert_desc = { cond : expression; message : string node }
-and compile_assert = compile_assert_desc node
 
 and statement_desc =
   | Expression of expression
   | Let of let_stmt
-  | CompileAssert of compile_assert
+  | Directive of directive
   | Return of expression option
   | Defer of expression
   | Iter of iter_stmt
@@ -372,6 +370,19 @@ and enum_literal_desc = {
 }
 
 and enum_literal = enum_literal_desc node
+
+and directive_desc =
+  | DirectiveCall of directive_call
+  | DirectiveCompileTime of directive_compile_time
+
+and directive = directive_desc node
+and directive_call = { name : identifier; args : expression list }
+
+and directive_compile_time = {
+  name : identifier;
+  cond : expression;
+  message : string node;
+}
 
 type parsed_program = {
   program : program;

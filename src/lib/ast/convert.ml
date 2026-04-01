@@ -389,18 +389,31 @@ and cst_statement_to_surface (stmt : Cst.statement) : Surface.statement option =
                   name = cst_identifier_to_surface binding.value.name;
                   init_expr = cst_expr_to_surface binding.value.init_expr;
                 }))
-    | Cst.CompileAssert compile_assert ->
-        Some
-          (Surface.CompileAssert
-             (mk_surface compile_assert.loc
-                {
-                  Surface.cond = cst_expr_to_surface compile_assert.value.cond;
-                  message =
-                    {
-                      value = compile_assert.value.message.value;
-                      loc = compile_assert.value.message.loc;
-                    };
-                }))
+    | Cst.Directive directive -> (
+        match directive.value with
+        | DirectiveCall c ->
+            failwith
+              (Printf.sprintf "directive calls not yet implemented (for %s)"
+                 c.name.value)
+        | DirectiveCompileTime compile_time -> (
+            match compile_time.name.value with
+            | "assert" ->
+                Some
+                  (Surface.CompileAssert
+                     (mk_surface directive.loc
+                        {
+                          Surface.cond = cst_expr_to_surface compile_time.cond;
+                          message =
+                            {
+                              value = compile_time.message.value;
+                              loc = compile_time.message.loc;
+                            };
+                        }))
+            | _ ->
+                (* TODO: this is probably too early to bail, we should store in an "UnknownCompileTimeDirective" or sometihng and bail in a later pass, but works for now *)
+                failwith
+                  (Printf.sprintf "compile-time directive %s is not known"
+                     compile_time.name.value)))
     | Cst.Return expr ->
         Some (Surface.Return (Option.map cst_expr_to_surface expr))
     | Cst.Defer expr -> Some (Surface.Defer (cst_expr_to_surface expr))

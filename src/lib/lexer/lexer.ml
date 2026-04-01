@@ -50,14 +50,12 @@ type symbol =
   | Bang
   | Tilde
   | Underscore
-
-type directive = Assert
+  | At
 
 module Raw = struct
   type t =
     | Trivia of trivia
     | Ident of string
-    | Directive of directive
     | Numeric_type of numeric_type
     | Vec_type of vec_type
     | Mat_type of mat_type
@@ -272,7 +270,7 @@ let should_split_rshift rest =
           true
       | Arrow | FatArrow | Walrus | LogicAnd | LogicOr | EqEq | BangEq | LtEq
       | GtEq | LShift | RShift | LParen | LBrace | Lt | Plus | Minus | Slash
-      | Percent | Equal | Ampersand | Pipe | Bang | Tilde | Underscore ->
+      | Percent | Equal | Ampersand | Pipe | Bang | Tilde | Underscore | At ->
           false)
   | Some _ -> false
 
@@ -358,7 +356,6 @@ let rec lex buf acc =
       let text = Sedlexing.Utf8.lexeme buf in
       lex buf (push_token buf (Numeric_type (numeric_type_of_string text)) acc)
   | vec_hole_type -> lex buf (push_token buf Vec_hole_type acc)
-  | assert_directive -> lex buf (push_token buf (Directive Assert) acc)
   | vec_type ->
       let text = Sedlexing.Utf8.lexeme buf in
       lex buf (push_token buf (Vec_type (vec_type_of_string text)) acc)
@@ -425,6 +422,7 @@ let rec lex buf acc =
   | '!' -> lex buf (push_token buf (make_symbol Bang) acc)
   | '~' -> lex buf (push_token buf (make_symbol Tilde) acc)
   | '_' -> lex buf (push_token buf (make_symbol Underscore) acc)
+  | '@' -> lex buf (push_token buf (make_symbol At) acc)
   | ident -> lex buf (push_token buf (Ident (Sedlexing.Utf8.lexeme buf)) acc)
   | eof ->
       let acc = push_token buf EOF acc in
