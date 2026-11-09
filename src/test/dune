@@ -13,6 +13,7 @@
   test_memory
   test_collections
   test_ffi
+  test_pair_abi
   test_src_ml)
  (link_flags :standard -cclib -L/opt/homebrew/lib)
  (libraries haven unix))

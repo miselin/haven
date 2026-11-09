@@ -16,6 +16,7 @@
   analysis_typing
   analysis_verify
   ast
+  c_abi
   cimport
   convert
   core_ast

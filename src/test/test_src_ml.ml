@@ -10,6 +10,7 @@ let suites =
     ("memory", Test_memory.run);
     ("collections", Test_collections.run);
     ("ffi", Test_ffi.run);
+    ("pair-abi", Test_pair_abi.run);
     ("native", Test_rc.run);
   ]
 

@@ -21,6 +21,7 @@ type target_info = {
   long_long_bits : int;
   pointer_bits : int;
   char_unsigned : bool;
+  apple_arm64 : bool;
 }
 
 type c_type =
@@ -125,27 +126,6 @@ let ends_with ~suffix text =
 
 let trim = String.trim
 
-let replace_all text needle replacement =
-  let needle_len = String.length needle in
-  if needle_len = 0 then text
-  else
-    let len = String.length text in
-    let buffer = Buffer.create len in
-    let rec loop index =
-      if index >= len then ()
-      else if
-        index + needle_len <= len
-        && String.equal needle (String.sub text index needle_len)
-      then (
-        Buffer.add_string buffer replacement;
-        loop (index + needle_len))
-      else (
-        Buffer.add_char buffer text.[index];
-        loop (index + 1))
-    in
-    loop 0;
-    Buffer.contents buffer
-
 let starts_with_at text ~index ~prefix =
   let prefix_len = String.length prefix in
   index + prefix_len <= String.length text
@@ -188,6 +168,10 @@ let skip_balanced text index =
     in
     loop index 0
 
+let c_identifier_char = function
+  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true
+  | _ -> false
+
 let remove_gnu_attributes text =
   let prefixes = [ "__attribute__"; "__attribute" ] in
   let len = String.length text in
@@ -197,7 +181,12 @@ let remove_gnu_attributes text =
     else
       match
         List.find_opt
-          (fun prefix -> starts_with_at text ~index ~prefix)
+          (fun prefix ->
+            (index = 0 || not (c_identifier_char text.[index - 1]))
+            && starts_with_at text ~index ~prefix
+            &&
+            let after = skip_spaces text (index + String.length prefix) in
+            after < len && text.[after] = '(')
           prefixes
       with
       | Some prefix ->
@@ -243,6 +232,7 @@ let is_haven_keyword =
       "defer";
       "else";
       "enum";
+      "f64";
       "fn";
       "foreign";
       "Function";
@@ -337,6 +327,10 @@ let load_target_info () =
               long_bits = find_int "__SIZEOF_LONG__" * 8;
               long_long_bits = find_int "__SIZEOF_LONG_LONG__" * 8;
               pointer_bits = find_int "__SIZEOF_POINTER__" * 8;
+              apple_arm64 =
+                Option.is_some (get_macro_define "__APPLE__" lines)
+                && (Option.is_some (get_macro_define "__aarch64__" lines)
+                   || Option.is_some (get_macro_define "__arm64__" lines));
               char_unsigned =
                 Option.is_some (get_macro_define "__CHAR_UNSIGNED__" lines);
             }
@@ -455,16 +449,42 @@ let split_call_suffix text =
 
 let remove_qualifiers text =
   let text = remove_gnu_attributes text in
-  let text = replace_all text "__restrict" "" in
-  let text = replace_all text "__const" "" in
-  let text = replace_all text "restrict" "" in
-  let text = replace_all text "volatile" "" in
-  let text = replace_all text "const" "" in
-  let text = replace_all text "_Nonnull" "" in
-  let text = replace_all text "_Nullable" "" in
-  let text = replace_all text "_Noreturn" "" in
-  let text = replace_all text "noreturn" "" in
-  text |> String.split_on_char ' '
+  let qualifiers =
+    [
+      "const";
+      "__const";
+      "__const__";
+      "volatile";
+      "__volatile";
+      "__volatile__";
+      "restrict";
+      "__restrict";
+      "__restrict__";
+      "_Nonnull";
+      "_Nullable";
+      "_Noreturn";
+      "noreturn";
+    ]
+  in
+  let buffer = Buffer.create (String.length text) in
+  let rec token_end index =
+    if index < String.length text && c_identifier_char text.[index] then
+      token_end (index + 1)
+    else index
+  in
+  let rec loop index =
+    if index < String.length text then
+      if c_identifier_char text.[index] then (
+        let finish = token_end index in
+        let token = String.sub text index (finish - index) in
+        if not (List.mem token qualifiers) then Buffer.add_string buffer token;
+        loop finish)
+      else (
+        Buffer.add_char buffer text.[index];
+        loop (index + 1))
+  in
+  loop 0;
+  Buffer.contents buffer |> String.split_on_char ' '
   |> List.filter (fun token -> not (String.equal token ""))
   |> String.concat " "
 
@@ -472,6 +492,26 @@ let has_unsupported_c_syntax text =
   String.contains text '^'
   || contains_substring text "__bsearch_noescape"
   || contains_substring text "noescape"
+  || List.exists (contains_substring text)
+       [
+         "vector_size";
+         "ext_vector_type";
+         "neon_vector_type";
+         "neon_polyvector_type";
+         "swiftcall";
+         "preserve_most";
+         "preserve_all";
+         "preserve_none";
+         "swiftasynccall";
+         "ms_abi";
+         "sysv_abi";
+         "vectorcall";
+         "fastcall";
+         "stdcall";
+         "regcall";
+         "aarch64_vector_pcs";
+         "aarch64_sve_pcs";
+       ]
 
 let rec parse_c_type target_info text =
   let text = text |> remove_qualifiers |> trim in
@@ -844,6 +884,7 @@ let decls_of_node target_info node_by_id json =
           with Failure _ -> [])
     | "TypedefDecl" -> (
         if String.equal name "" || not (is_valid_identifier name) then []
+        else if has_layout_attributes json then [ CTypeForward name ]
         else
           match typedef_owned_tag json with
           | Some tag -> (
@@ -903,24 +944,39 @@ let render_source decls =
 
 (* LLVM aggregate values are not C ABI signatures: e.g. Apple AArch64
    passes a pair of C ints as one i64, not two i32 arguments. Keep records
-   usable through pointers, but do not invent a by-value ABI. *)
-let prune_unsupported_function_abis decls =
+   usable through pointers; admit only the explicitly proven Pair32 class. *)
+let prune_unsupported_function_abis ~allow_pair32 decls =
   let aliases =
     List.filter_map
       (function CTypeAlias (name, ty) -> Some (name, ty) | _ -> None)
       decls
   in
+  let records =
+    List.filter_map
+      (function CTypeStruct (name, fields) -> Some (name, fields) | _ -> None)
+      decls
+  in
+  (* Field aliases may hide enum widths, alignment or vector attributes that
+     this importer does not yet model. Only direct C integer fields prove
+     this first aggregate class; record-name aliases remain supported. *)
+  let integer_width = function CInt (_, bits) -> Some bits | _ -> None in
   let rec abi_value seen = function
     | CVoid | CInt _ | CFloat | CDouble | CString | CPointer _ -> true
     | CArray _ | CUnsupported _ -> false
     | CFunction (params, ret, _) ->
         abi_value seen ret && List.for_all (abi_value seen) params
-    | CNamed name ->
+    | CNamed name -> (
         if List.mem name seen then false
         else
-          Option.fold ~none:false
-            ~some:(abi_value (name :: seen))
-            (List.assoc_opt name aliases)
+          match List.assoc_opt name aliases with
+          | Some ty -> abi_value (name :: seen) ty
+          | None ->
+              allow_pair32
+              && Option.fold ~none:false
+                   ~some:(fun fields ->
+                     C_abi.is_pair32
+                       (List.map (fun (_, ty) -> integer_width ty) fields))
+                   (List.assoc_opt name records))
   in
   let rec callbacks_supported = function
     | CFunction _ as ty -> abi_value [] ty
@@ -1032,7 +1088,12 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
               Hashtbl.to_seq_values table
               |> List.of_seq
               |> List.sort (fun (left, _) (right, _) -> Int.compare left right)
-              |> List.map snd |> prune_unsupported_function_abis
+              |> List.map snd
+              |> prune_unsupported_function_abis
+                   ~allow_pair32:
+                     (target_info.apple_arm64
+                     && C_abi.supports_pair32
+                          (Llvm_target.Target.default_triple ()))
               |> prune_unlowerable_decls
             in
             let source = render_source decls in

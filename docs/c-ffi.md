@@ -49,11 +49,19 @@ pointer-taking APIs can be imported, but by-value APIs and field access are
 unavailable. Use C accessor functions or a wrapper instead. The same applies
 to records containing unsupported field types.
 
-Ordinary C records can be used through pointers. Functions and callbacks
-passing or returning records by value are omitted: these require target-specific
-ABI coercions, not LLVM's ordinary aggregate types. For example, Apple AArch64
-passes a pair of C `int` fields in one 64-bit register. Use pointer-based wrapper
-functions until this ABI lowering is implemented. Manually declaring a foreign function
+Ordinary C records can be used through pointers. On Apple AArch64, the exact
+**Pair32** class also supports by-value parameters and returns: two direct
+32-bit C integer fields, with ordinary 8-byte size and 4-byte alignment.
+Signed and unsigned fields may be mixed. Field typedefs, enum fields, nested
+records, vectors, special alignment/packing, and all other shapes remain
+excluded. Other targets still reject all C aggregate-by-value imports.
+
+This rule is applied consistently to Haven internal/public functions,
+callbacks, lifecycle arguments, and variadic tails, not just direct C calls.
+Rebuild all Haven objects using Pair32 interfaces: their physical ABI changed
+from a raw LLVM struct to a single 64-bit value. See
+[C aggregate ABI lowering](c-aggregate-abi.md) for evidence, tests, and the
+roadmap for broader support. Manually declaring a foreign function
 does not verify that its signature matches the C declaration.
 
 `cimport` is not a complete C binding generator. C++ ABI, arbitrary calling

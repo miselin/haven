@@ -649,6 +649,55 @@ let build_alloca t ty name =
   Llvm.position_at_end current_block t.builder;
   slot
 
+let uses_pair32_abi t resolved =
+  C_abi.supports_pair32 (Llvm.target_triple t.llmodule)
+  && Option.fold ~none:false
+       ~some:(fun fields ->
+         C_abi.is_pair32
+           (List.map
+              (function
+                | _, Analysis.ResolvedInt (_, bits) -> Some bits | _ -> None)
+              fields)
+         && Llvm_target.DataLayout.abi_size
+              (llvm_type_of_resolved t resolved)
+              t.data_layout
+            = 8L
+         && Llvm_target.DataLayout.abi_align
+              (llvm_type_of_resolved t resolved)
+              t.data_layout
+            = 4)
+       (Analysis.lookup_struct_fields t.type_env dummy_loc resolved)
+
+let abi_type t resolved =
+  if uses_pair32_abi t resolved then i64_type t
+  else llvm_type_of_resolved t resolved
+
+let abi_function_type t ~intrinsic params ret vararg =
+  let lower ty =
+    if intrinsic then llvm_type_of_resolved t ty else abi_type t ty
+  in
+  let params = Array.of_list (List.map lower params) in
+  if vararg then Llvm.var_arg_function_type (lower ret) params
+  else Llvm.function_type (lower ret) params
+
+let pack_abi_value t resolved value =
+  if not (uses_pair32_abi t resolved) then value
+  else
+    (* Exact eight-byte objects only. An i64 scratch slot provides sufficient
+       alignment without reading padding beyond the source object. *)
+    let slot = build_alloca t (i64_type t) "abi.pack" in
+    ignore (Llvm.build_store value slot t.builder);
+    Llvm.build_load (i64_type t) slot "abi.i64" t.builder
+
+let unpack_abi_value t resolved value =
+  if not (uses_pair32_abi t resolved) then value
+  else
+    let slot = build_alloca t (i64_type t) "abi.unpack" in
+    ignore (Llvm.build_store value slot t.builder);
+    Llvm.build_load
+      (llvm_type_of_resolved t resolved)
+      slot "abi.record" t.builder
+
 let create_string_literal t value =
   let name = Printf.sprintf ".str.%d" t.next_string_id in
   t.next_string_id <- t.next_string_id + 1;
@@ -1054,10 +1103,13 @@ let emit_lifecycle_call t _resolved (fn_decl : Core.function_decl) storage
       | self_param :: extra_param_tys
         when Analysis.resolved_is_pointerish self_param
              && List.length extra_param_tys = List.length extra_args ->
-          ignore
-            (Llvm.build_call fn_type fn
-               (Array.of_list (storage :: extra_args))
-               "" t.builder)
+          let args =
+            List.map2 (pack_abi_value t) params (storage :: extra_args)
+          in
+          let call =
+            Llvm.build_call fn_type fn (Array.of_list args) "" t.builder
+          in
+          add_integer_abi_attrs t Llvm.add_call_site_attr call params ret
       | self_param :: _ when not (Analysis.resolved_is_pointerish self_param) ->
           fail ~loc:fn_decl.loc
             "lifecycle hook %s self parameter must be pointer-like"
@@ -2469,6 +2521,12 @@ and emit_collection_call t (_expr : Core.expression) name (call : Core.call) =
 and emit_call t (expr : Core.expression) (call : Core.call) =
   let emit_function_call params ret vararg =
     let target_value = emit_expr t call.value.target in
+    let intrinsic =
+      String.starts_with ~prefix:"llvm." (Llvm.value_name target_value)
+    in
+    let pack ty value =
+      if intrinsic then value else pack_abi_value t ty value
+    in
     let args =
       Array.of_list
         (List.mapi
@@ -2486,36 +2544,28 @@ and emit_call t (expr : Core.expression) (call : Core.call) =
                | Analysis.ResolvedInt (_, bits) when bits < 32 ->
                    emit_cast t arg_value arg_resolved
                      (Analysis.ResolvedInt (Haven_token.Token.Signed, 32))
-               | _ -> arg_value
+               | _ -> pack arg_resolved arg_value
              else
                let expected =
                  match List.nth_opt params index with
                  | Some ty -> ty
                  | None -> arg_resolved
                in
-               emit_cast t arg_value arg_resolved expected)
+               pack expected (emit_cast t arg_value arg_resolved expected))
            call.value.params)
     in
-    let fn_ty =
-      if vararg then
-        Llvm.var_arg_function_type
-          (llvm_type_of_resolved t ret)
-          (Array.of_list (List.map (llvm_type_of_resolved t) params))
-      else
-        Llvm.function_type
-          (llvm_type_of_resolved t ret)
-          (Array.of_list (List.map (llvm_type_of_resolved t) params))
-    in
+    let fn_ty = abi_function_type t ~intrinsic params ret vararg in
     let result =
       Llvm.build_call fn_ty target_value args
         (if Analysis.equal_resolved_type ret Analysis.ResolvedVoid then ""
          else "call")
         t.builder
     in
-    if not (String.starts_with ~prefix:"llvm." (Llvm.value_name target_value))
-    then add_integer_abi_attrs t Llvm.add_call_site_attr result params ret;
+    if not intrinsic then
+      add_integer_abi_attrs t Llvm.add_call_site_attr result params ret;
     if Analysis.equal_resolved_type ret Analysis.ResolvedVoid then unit_value t
-    else result
+    else if intrinsic then result
+    else unpack_abi_value t ret result
   in
   let emit_expected_enum_constructor (id : Core.identifier) enum_ty enum_name =
     match Analysis.lookup_enum_variant t.type_env call.loc enum_ty id.value with
@@ -3296,14 +3346,9 @@ let declare_function_symbol t (fn : Core.function_decl) =
   match resolved with
   | Analysis.ResolvedFunction (params, ret, vararg) ->
       let fn_ty =
-        if vararg then
-          Llvm.var_arg_function_type
-            (llvm_type_of_resolved t ret)
-            (Array.of_list (List.map (llvm_type_of_resolved t) params))
-        else
-          Llvm.function_type
-            (llvm_type_of_resolved t ret)
-            (Array.of_list (List.map (llvm_type_of_resolved t) params))
+        abi_function_type t
+          ~intrinsic:(Option.is_some fn.value.intrinsic)
+          params ret vararg
       in
       let fn_value =
         match fn.value.intrinsic with
@@ -3592,7 +3637,9 @@ let lower_function_body t (fn_decl : Core.function_decl) =
           Hashtbl.replace t.owned_storage
             (owned_key param.value.name.value param.loc)
             slot;
-          let param_value = Llvm.param symbol_fn index in
+          let param_value =
+            unpack_abi_value t resolved (Llvm.param symbol_fn index)
+          in
           ignore (Llvm.build_store param_value slot t.builder);
           add_symbol t param.value.name.value
             (Variable_symbol
@@ -3625,9 +3672,10 @@ let lower_function_body t (fn_decl : Core.function_decl) =
       | Some slot ->
           ignore
             (Llvm.build_ret
-               (Llvm.build_load
-                  (llvm_type_of_resolved t return_resolved_type)
-                  slot "retval" t.builder)
+               (pack_abi_value t return_resolved_type
+                  (Llvm.build_load
+                     (llvm_type_of_resolved t return_resolved_type)
+                     slot "retval" t.builder))
                t.builder)
       | None -> ignore (Llvm.build_ret_void t.builder));
       t.current_function <- None

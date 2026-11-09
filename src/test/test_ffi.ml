@@ -130,11 +130,49 @@ typedef struct __attribute__((aligned(32))) { int value; } Aligned;
 typedef struct { int length; char bytes[]; } Flexible;
 typedef struct { double value; } Wide;
 typedef struct { int x; int y; } Point;
-int wrong_point(Point value);
-Point wrong_point_result(void);
+int pair_argument(Point value);
+Point pair_result(void);
 typedef int (*PointCallback)(Point value);
-int wrong_callback(PointCallback callback);
+int pair_callback(PointCallback callback);
 int inspect_point(Point *value);
+int f64(int value);
+Point wrong_swift(Point p) __attribute__((swiftcall));
+typedef struct __attribute__((packed)) { int x; int y; } PackedPair;
+typedef struct __attribute__((aligned(16))) { int x; int y; } AlignedPair;
+typedef struct { float x; float y; } FloatPair;
+typedef struct { int x; float y; } MixedPair;
+typedef struct { long long x; } Single64;
+typedef struct { int x; int y; int z; } Triple32;
+typedef struct { Point nested; } NestedPair;
+PackedPair wrong_packed_pair(PackedPair p);
+AlignedPair wrong_aligned_pair(AlignedPair p);
+FloatPair wrong_float_pair(FloatPair p);
+MixedPair wrong_mixed_pair(MixedPair p);
+Single64 wrong_single64(Single64 p);
+Triple32 wrong_triple32(Triple32 p);
+NestedPair wrong_nested_pair(NestedPair p);
+typedef int PlainAlias;
+typedef struct { PlainAlias x; PlainAlias y; } AliasPair;
+AliasPair wrong_alias_pair(AliasPair p);
+typedef int Aligned32 __attribute__((aligned(8)));
+typedef struct { Aligned32 x; Aligned32 y; } AliasAlignedPair;
+AliasAlignedPair wrong_alias_aligned(AliasAlignedPair p);
+typedef struct { int x; int y; } TypedefAlignedPair __attribute__((aligned(16)));
+TypedefAlignedPair wrong_typedef_aligned(TypedefAlignedPair p);
+typedef enum { __BigValue = 0x100000000ULL } BigEnum;
+typedef struct { BigEnum x; unsigned int y; } EnumPair;
+EnumPair wrong_enum_pair(EnumPair p);
+typedef int Vector32 __attribute__((vector_size(8)));
+typedef struct { Vector32 x; Vector32 y; } VectorAliasPair;
+VectorAliasPair wrong_vector_alias(VectorAliasPair p);
+typedef struct { int x __attribute__((vector_size(4))); int y __attribute__((vector_size(4))); } DirectVectorPair;
+DirectVectorPair wrong_direct_vector(DirectVectorPair p);
+typedef long constint;
+typedef struct { constint x; constint y; } QualifierNamePair;
+QualifierNamePair wrong_qualifier_name(QualifierNamePair p);
+typedef long __attribute__int;
+typedef struct { __attribute__int x; __attribute__int y; } AttributeNamePair;
+AttributeNamePair wrong_attribute_name(AttributeNamePair p);
 double wrong_double(double value);
 long double wrong_long_double(long double value);
 int wrong_bits(Bits value);
@@ -166,9 +204,23 @@ int inspect_packed(Packed *value);
             ("unsafe declaration imported: " ^ name)
             (not (List.mem name names)))
         [
-          "wrong_point";
-          "wrong_point_result";
-          "wrong_callback";
+          "wrong_packed_pair";
+          "wrong_aligned_pair";
+          "wrong_float_pair";
+          "wrong_mixed_pair";
+          "wrong_single64";
+          "wrong_triple32";
+          "wrong_nested_pair";
+          "wrong_alias_pair";
+          "wrong_alias_aligned";
+          "wrong_typedef_aligned";
+          "wrong_enum_pair";
+          "wrong_vector_alias";
+          "wrong_direct_vector";
+          "f64";
+          "wrong_swift";
+          "wrong_qualifier_name";
+          "wrong_attribute_name";
           "wrong_long_double";
           "wrong_bits";
           "wrong_packed";
@@ -176,6 +228,14 @@ int inspect_packed(Packed *value);
           "wrong_flexible";
           "wrong_wide";
         ];
+      List.iter
+        (fun name ->
+          assert_true
+            ("pair32 import guard: " ^ name)
+            (List.mem name names
+            = Haven.Ast.C_abi.supports_pair32
+                (Llvm_target.Target.default_triple ())))
+        [ "pair_argument"; "pair_result"; "pair_callback" ];
       List.iter
         (fun name ->
           assert_true ("opaque pointer API lost: " ^ name) (List.mem name names))
