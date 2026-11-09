@@ -106,7 +106,7 @@ let rec surface_type_has_specialization_hole (ty : Surface.haven_type) =
   | Surface.TemplatedType templ ->
       List.exists surface_type_has_specialization_hole templ.value.inner
   | Surface.NumericType _ | Surface.VecType _ | Surface.MatrixType _
-  | Surface.FloatType | Surface.VoidType | Surface.StringType
+  | Surface.FloatType | Surface.F64Type | Surface.VoidType | Surface.StringType
   | Surface.CustomType _ ->
       false
 
@@ -605,6 +605,7 @@ and cst_type_to_surface (ty : Cst.haven_type) : Surface.haven_type =
     | Cst.VecHoleType -> Surface.VecHoleType
     | Cst.MatrixHoleType -> Surface.MatrixHoleType
     | Cst.FloatType -> Surface.FloatType
+    | Cst.F64Type -> Surface.F64Type
     | Cst.VoidType -> Surface.VoidType
     | Cst.StringType -> Surface.StringType
     | Cst.CustomType c ->
@@ -780,6 +781,7 @@ let rec surface_type_to_core (ty : Surface.haven_type) : Core.haven_type =
     | Surface.VecHoleType -> Core.VecHoleType
     | Surface.MatrixHoleType -> Core.MatrixHoleType
     | Surface.FloatType -> Core.FloatType
+    | Surface.F64Type -> Core.F64Type
     | Surface.VoidType -> Core.VoidType
     | Surface.StringType -> Core.StringType
     | Surface.CustomType c ->

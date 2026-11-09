@@ -16,3 +16,5 @@
 !camera/reference.py
 !memory/
 !memory/README.md
+
+!ffi/

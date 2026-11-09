@@ -106,6 +106,7 @@ let pp_token (token : Raw.tok) =
   | Vec_hole_type -> Printf.printf "VEC_HOLE_TYPE fvec?\n"
   | Mat_hole_type -> Printf.printf "MAT_HOLE_TYPE mat?\n"
   | Float_type -> Printf.printf "FLOAT_TYPE float\n"
+  | F64_type -> Printf.printf "F64_TYPE f64\n"
   | Void_type -> Printf.printf "VOID_TYPE void\n"
   | Str_type -> Printf.printf "STR_TYPE str\n"
   | Literal lit -> pp_literal lit

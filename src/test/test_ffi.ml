@@ -58,7 +58,7 @@ let run_native ?header ~name ~source ~harness () =
                  ([ c; obj; runtime; "-o"; exe ]
                  @
                  if Haven.Ast.Platform_defaults_common.is_linux_host () then
-                   [ "-no-pie" ]
+                   [ "-no-pie"; "-lm" ]
                  else []));
           Test_rc.require_success
             (name ^ " run " ^ opt.label)
@@ -169,7 +169,6 @@ int inspect_packed(Packed *value);
           "wrong_point";
           "wrong_point_result";
           "wrong_callback";
-          "wrong_double";
           "wrong_long_double";
           "wrong_bits";
           "wrong_packed";
@@ -222,7 +221,135 @@ int main(void) {
 }
 |}
 
+let double_header =
+  {|
+typedef double (*DoubleCallback)(double);
+double check_double(double value);
+double apply_double(DoubleCallback callback, double value);
+int check_double_tail(int marker, ...);
+typedef struct { unsigned char tag; double value; float narrow; } DoubleRecord;
+int mutate_double(DoubleRecord *record);
+|}
+
+let double_source =
+  {|
+cimport "api.h";
+cimport "math.h";
+data f64 precise_constant = 0.123456789012345;
+data f64 unsigned_constant = as<f64>(as<u8>(255));
+data f64 narrowed_constant = as<f64>(as<float>(16777217.0));
+data f64 widened_constant = as<float>(16777217.0);
+data u64 unsigned_upper = as<u64>(as<f64>(9223372036854777856.0));
+data f64[2] constant_values = { as<float>(1.25), 16777217.0 };
+type ConstantRecord = struct { f64 value; i32 marker; };
+data ConstantRecord constant_record = { as<float>(1.25), 7 };
+type SingleDouble = struct { f64 value; };
+data SingleDouble single_constant = { as<float>(1.25) };
+fn make_single() -> float { 2.5 }
+data SingleDouble single_runtime = { make_single() };
+fn twice_double(f64 value) -> f64 { value * 2.0 }
+pub fn haven_double(f64 value) -> f64 { value + precise_constant }
+pub fn double_ne(f64 x, f64 y) -> u1 { x != y }
+pub fn double_eq(f64 x, f64 y) -> u1 { x == y }
+pub fn double_less(f64 x, f64 y) -> u1 { x < y }
+pub fn double_truth(f64 x) -> i32 { if x { 1 } else { 0 } }
+pub fn float_ne(float x, float y) -> u1 { x != y }
+pub fn float_truth(float x) -> i32 { if x { 1 } else { 0 } }
+pub impure fn sut() -> i32 {
+  let f64 precise = 16777217.0;
+  if check_double(precise) != 16777218.0 { ret 1; };
+  if apply_double(twice_double, precise) != 33554434.0 { ret 2; };
+  if check_double_tail(7, precise) != 0 { ret 3; };
+  let mut DoubleRecord record = { 251, precise, 1.25 };
+  if mutate_double(ref record) != 0 { ret 4; };
+  if record.value != 16777219.0 { ret 5; };
+  let float narrowed = as<float>(precise);
+  if as<f64>(narrowed) != 16777216.0 { ret 6; };
+  if precise + as<float>(0.5) != 16777217.5 { ret 7; };
+  if as<i32>(as<f64>(42)) != 42 { ret 8; };
+  if as<f64>(as<u64>(-1)) != 18446744073709551616.0 { ret 9; };
+  if -precise != -16777217.0 { ret 10; };
+  if precise / 2.0 != 8388608.5 { ret 11; };
+  if precise % 2.0 != 1.0 { ret 12; };
+  if unsigned_constant != 255.0 { ret 13; };
+  if narrowed_constant != 16777216.0 { ret 14; };
+  let f64[3] values = { 16777217.0, 1.0, 2.0 };
+  let f64 total = fold each value of values with f64 acc = 0.0 { acc + value };
+  if total != 16777220.0 { ret 15; };
+  let f64 contextual = (16777217.0 + 1.0) - 1.0;
+  if contextual != 16777217.0 { ret 16; };
+  if size<f64> != 8 || size<float> != 4 { ret 17; };
+  let u64 expected_upper = (as<u64>(1) << 63) + 2048;
+  if unsigned_upper != expected_upper { ret 18; };
+  let f64 upper = 9223372036854777856.0;
+  if as<u64>(upper) != expected_upper { ret 19; };
+  if sqrt(4.0) != 2.0 || cos(0.0) != 1.0 { ret 20; };
+  if constant_values[0] != 1.25 || constant_values[1] != 16777217.0 { ret 21; };
+  if constant_record.value != 1.25 { ret 22; };
+  if as<f64>(16777217.0) != 16777217.0 { ret 23; };
+  if as<f64>(1 / 2) != 0.0 { ret 24; };
+  if widened_constant != 16777216.0 { ret 25; };
+  if single_constant.value != 1.25 || single_runtime.value != 2.5 { ret 26; };
+  0
+}
+|}
+
+let double_harness =
+  {|
+#include "api.h"
+#include <stdarg.h>
+#include <math.h>
+extern int sut(void);
+extern double haven_double(double value);
+extern _Bool double_ne(double x, double y);
+extern _Bool double_eq(double x, double y);
+extern _Bool double_less(double x, double y);
+extern int double_truth(double x);
+extern _Bool float_ne(float x, float y);
+extern int float_truth(float x);
+double check_double(double value) { return value == 16777217.0 ? value + 1.0 : 0.0; }
+double apply_double(DoubleCallback callback, double value) { return callback(value); }
+int check_double_tail(int marker, ...) {
+  va_list ap; va_start(ap, marker);
+  double value = va_arg(ap, double);
+  va_end(ap); return marker != 7 || value != 16777217.0;
+}
+int mutate_double(DoubleRecord *record) {
+  if (record->tag != 251 || record->value != 16777217.0 || record->narrow != 1.25f) return 1;
+  record->value += 2.0; return 0;
+}
+int main(void) {
+  if (fabs(haven_double(1.0) - 1.123456789012345) > 1e-15) return 30;
+  if (!double_ne(NAN, NAN) || double_eq(NAN, NAN) || double_less(NAN, 0.0)) return 31;
+  if (!double_truth(NAN) || !double_truth(INFINITY) || double_truth(-0.0)) return 32;
+  if (!double_eq(-0.0, 0.0) || double_ne(-0.0, 0.0)) return 33;
+  if (!float_ne(NAN, NAN) || !float_truth(NAN) || float_truth(-0.0f)) return 34;
+  return sut();
+}
+|}
+
 let run () =
+  let double_ir =
+    Test_llvm_ir.emit_ir
+      {|
+pub fn wide(f64 x, float small) -> f64 { x + as<f64>(small) }
+pub fn narrow(f64 x) -> float { as<float>(x) }
+|}
+  in
+  List.iter
+    (fun needle ->
+      assert_true
+        ("f64 LLVM representation: " ^ needle)
+        (string_contains double_ir needle))
+    [
+      "define double @wide(double";
+      "define float @narrow(double";
+      "fpext float";
+      "fptrunc double";
+      "fadd double";
+    ];
+  run_native ~header:double_header ~name:"double" ~source:double_source
+    ~harness:double_harness ();
   List.iter
     (fun (triple, expected) ->
       assert_true

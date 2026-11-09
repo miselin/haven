@@ -1300,6 +1300,7 @@ builtin_type
            | VEC_TYPE
            | MAT_TYPE
            | 'float'
+           | 'f64'
            | 'void'
            | 'str'
 ```

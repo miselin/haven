@@ -27,6 +27,7 @@ type c_type =
   | CVoid
   | CInt of Haven_token.Token.signedness * int
   | CFloat
+  | CDouble
   | CUnsupported of string
   | CString
   | CPointer of c_type
@@ -527,7 +528,8 @@ and parse_base_type target_info text =
   | "_Bool" | "bool" -> CInt (Haven_token.Token.Unsigned, 1)
   | "__builtin_va_list" | "__builtin_ms_va_list" -> CPointer CVoid
   | "float" -> CFloat
-  | "double" | "long double" -> CUnsupported text
+  | "double" -> CDouble
+  | "long double" -> CUnsupported text
   | "char" ->
       CInt
         ( (if target_info.char_unsigned then Haven_token.Token.Unsigned
@@ -563,6 +565,7 @@ let rec c_type_to_haven = function
         | Haven_token.Token.Unsigned -> 'u')
         bits
   | CFloat -> "float"
+  | CDouble -> "f64"
   | CUnsupported name -> failwith ("unsupported C type: " ^ name)
   | CString -> "cstr"
   | CPointer CString -> "cstr[1]*"
@@ -580,7 +583,7 @@ let rec c_type_to_haven = function
   | CNamed name -> name
 
 let rec is_renderable_type = function
-  | CVoid | CInt _ | CFloat | CString | CNamed _ -> true
+  | CVoid | CInt _ | CFloat | CDouble | CString | CNamed _ -> true
   | CUnsupported _ -> false
   | CPointer inner -> is_renderable_type inner
   | CArray (inner, _) -> is_renderable_type inner
@@ -588,7 +591,7 @@ let rec is_renderable_type = function
       is_renderable_type ret && List.for_all is_renderable_type params
 
 let rec collect_named_types acc = function
-  | CVoid | CInt _ | CFloat | CString | CUnsupported _ -> acc
+  | CVoid | CInt _ | CFloat | CDouble | CString | CUnsupported _ -> acc
   | CPointer inner -> collect_named_types acc inner
   | CArray (inner, _) -> collect_named_types acc inner
   | CFunction (params, ret, _) ->
@@ -617,7 +620,7 @@ let decl_referenced_names = function
   | CConstDecl { ty; _ } -> collect_named_types [] ty
 
 let rec collect_value_named_types acc ?(behind_pointer = false) = function
-  | CVoid | CInt _ | CFloat | CString | CUnsupported _ -> acc
+  | CVoid | CInt _ | CFloat | CDouble | CString | CUnsupported _ -> acc
   | CPointer inner -> collect_value_named_types acc ~behind_pointer:true inner
   | CArray (inner, _) -> collect_value_named_types acc ~behind_pointer inner
   | CFunction (params, ret, _) ->
@@ -908,7 +911,7 @@ let prune_unsupported_function_abis decls =
       decls
   in
   let rec abi_value seen = function
-    | CVoid | CInt _ | CFloat | CString | CPointer _ -> true
+    | CVoid | CInt _ | CFloat | CDouble | CString | CPointer _ -> true
     | CArray _ | CUnsupported _ -> false
     | CFunction (params, ret, _) ->
         abi_value seen ret && List.for_all (abi_value seen) params
@@ -922,7 +925,8 @@ let prune_unsupported_function_abis decls =
   let rec callbacks_supported = function
     | CFunction _ as ty -> abi_value [] ty
     | CPointer ty | CArray (ty, _) -> callbacks_supported ty
-    | CVoid | CInt _ | CFloat | CString | CNamed _ | CUnsupported _ -> true
+    | CVoid | CInt _ | CFloat | CDouble | CString | CNamed _ | CUnsupported _ ->
+        true
   in
   List.filter
     (function

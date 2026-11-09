@@ -1,0 +1,13 @@
+// C double is Haven f64. float and fvec components remain 32-bit.
+// macOS: haven examples/ffi/double_math.hv -o /tmp/double_math
+// Linux: haven examples/ffi/double_math.hv --Xl -lm -o /tmp/double_math
+cimport "math.h";
+cimport "stdio.h";
+
+pub impure fn main() -> i32 {
+    let f64 precise = 16777217.0;
+    let float rounded = as<float>(precise);
+    printf("f64: %.0f; float: %.0f; sqrt(2): %.15f\n", precise, rounded, sqrt(2.0));
+    if precise != 16777217.0 || as<f64>(rounded) != 16777216.0 { ret 1; };
+    0
+}

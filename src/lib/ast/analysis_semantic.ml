@@ -444,8 +444,13 @@ module Semantic = struct
     | Core.ToBool inner ->
         check_expression state env loop_depth inner;
         check_scalar_truthy inner
-    | Core.Unary unary ->
-        check_expression state env loop_depth unary.value.inner
+    | Core.Unary unary -> (
+        check_expression state env loop_depth unary.value.inner;
+        match (unary.value.op, expr_resolved_type state unary.value.inner) with
+        | Core.Complement, Some (ResolvedFloat | ResolvedF64) ->
+            add_diagnostic state Error expr.loc
+              "bitwise complement requires an integer operand"
+        | _ -> ())
     | Core.Binary binary -> (
         check_expression state env loop_depth binary.value.left;
         check_expression state env loop_depth binary.value.right;
@@ -461,8 +466,9 @@ module Semantic = struct
           match (left_resolved, right_resolved) with
           | Some (ResolvedFunction _), _ | _, Some (ResolvedFunction _) -> false
           | Some left, Some right ->
-              (resolved_is_pointerish left && resolved_is_numeric right)
-              || (resolved_is_numeric left && resolved_is_pointerish right)
+              let is_integer = function ResolvedInt _ -> true | _ -> false in
+              (resolved_is_pointerish left && is_integer right)
+              || (is_integer left && resolved_is_pointerish right)
           | _ -> false
         in
         let vector_or_matrix_result =
@@ -490,10 +496,12 @@ module Semantic = struct
               add_diagnostic state Error expr.loc
                 "binary arithmetic requires numeric operands"
         | Core.LeftShift | Core.RightShift | Core.BitwiseAnd | Core.BitwiseOr
-        | Core.BitwiseXor ->
-            if not numeric_pair then
-              add_diagnostic state Error expr.loc
-                "bitwise operations require numeric operands"
+        | Core.BitwiseXor -> (
+            match (left_resolved, right_resolved) with
+            | Some (ResolvedInt _), Some (ResolvedInt _) -> ()
+            | _ ->
+                add_diagnostic state Error expr.loc
+                  "bitwise operations require integer operands")
         | Core.IsEqual | Core.NotEqual ->
             if not compatible_pair then
               add_diagnostic state Error expr.loc

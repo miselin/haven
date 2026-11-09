@@ -47,6 +47,7 @@ type metavar = {
 type resolved_ty =
   | ResolvedInt of signedness * int
   | ResolvedFloat
+  | ResolvedF64
   | ResolvedString
   | ResolvedVoid
   | ResolvedPointer of resolved_ty
@@ -223,6 +224,7 @@ let mk_literal loc value : Core.literal =
 
 let void_type loc = mk_type loc Core.VoidType
 let float_type loc = mk_type loc Core.FloatType
+let f64_type loc = mk_type loc Core.F64Type
 let string_type loc = mk_type loc Core.StringType
 
 let bool_type loc =
@@ -246,7 +248,7 @@ let rec type_has_specialization_hole (ty : Core.haven_type) =
   | Core.TemplatedType templ ->
       List.exists type_has_specialization_hole templ.value.inner
   | Core.NumericType _ | Core.VecType _ | Core.MatrixType _ | Core.FloatType
-  | Core.VoidType | Core.StringType | Core.CustomType _ ->
+  | Core.F64Type | Core.VoidType | Core.StringType | Core.CustomType _ ->
       false
 
 let function_has_specialization_param (fn : Core.function_decl) =
@@ -259,7 +261,7 @@ let type_class_of_type (ty : Core.haven_type) =
   | Core.NumericType { signedness = Unsigned; bits = 1 } ->
       [ TypeClassBool; TypeClassNumeric ]
   | Core.NumericType _ -> [ TypeClassNumeric ]
-  | Core.FloatType -> [ TypeClassFloat ]
+  | Core.FloatType | Core.F64Type -> [ TypeClassFloat ]
   | Core.StringType -> [ TypeClassString ]
   | Core.VoidType -> [ TypeClassVoid ]
   | Core.PointerType _ -> [ TypeClassPointer ]
@@ -345,6 +347,7 @@ let rec equal_type (left : Core.haven_type) (right : Core.haven_type) =
   | Core.VecHoleType, Core.VecHoleType
   | Core.MatrixHoleType, Core.MatrixHoleType ->
       true
+  | Core.F64Type, Core.F64Type
   | Core.FloatType, Core.FloatType
   | Core.VoidType, Core.VoidType
   | Core.StringType, Core.StringType ->
@@ -377,7 +380,7 @@ let is_numeric_type (ty : Core.haven_type) =
 
 let is_scalar_truthy_type (ty : Core.haven_type) =
   match ty.value with
-  | Core.ManagedType _ | Core.NumericType _ | Core.FloatType
+  | Core.ManagedType _ | Core.NumericType _ | Core.FloatType | Core.F64Type
   | Core.PointerType _ | Core.CellType _ ->
       true
   | _ -> false
@@ -385,6 +388,7 @@ let is_scalar_truthy_type (ty : Core.haven_type) =
 let rec equal_resolved_type left right =
   match (left, right) with
   | ResolvedInt (ls, lb), ResolvedInt (rs, rb) -> ls = rs && lb = rb
+  | ResolvedF64, ResolvedF64
   | ResolvedFloat, ResolvedFloat
   | ResolvedString, ResolvedString
   | ResolvedVoid, ResolvedVoid ->
@@ -412,6 +416,7 @@ let rec equal_resolved_type left right =
 let rec core_type_of_resolved_ty loc = function
   | ResolvedInt (signedness, bits) -> numeric_type loc signedness bits
   | ResolvedFloat -> float_type loc
+  | ResolvedF64 -> f64_type loc
   | ResolvedString -> string_type loc
   | ResolvedVoid -> void_type loc
   | ResolvedPointer inner ->
@@ -469,6 +474,7 @@ let rec core_type_of_resolved_ty loc = function
 let rec string_of_resolved_ty = function
   | ResolvedInt (_, bits) -> Printf.sprintf "i%d" bits
   | ResolvedFloat -> "float"
+  | ResolvedF64 -> "f64"
   | ResolvedString -> "str"
   | ResolvedVoid -> "void"
   | ResolvedVec vec -> Printf.sprintf "vec%d" vec.dimension
@@ -491,7 +497,7 @@ let rec string_of_resolved_ty = function
 let resolved_is_bool = function ResolvedInt (Unsigned, 1) -> true | _ -> false
 
 let resolved_is_numeric = function
-  | ResolvedInt _ | ResolvedFloat -> true
+  | ResolvedInt _ | ResolvedFloat | ResolvedF64 -> true
   | _ -> false
 
 let resolved_is_vector = function
@@ -543,6 +549,13 @@ let resolved_arithmetic_binary_result op left right =
       ResolvedInt (Signed, signed_bits) )
     when signed_bits > unsigned_bits ->
       Some (ResolvedInt (Signed, signed_bits))
+  | ( (Core.Add | Core.Subtract | Core.Multiply | Core.Divide | Core.Modulo),
+      ResolvedF64,
+      (ResolvedF64 | ResolvedFloat | ResolvedInt _) )
+  | ( (Core.Add | Core.Subtract | Core.Multiply | Core.Divide | Core.Modulo),
+      (ResolvedFloat | ResolvedInt _),
+      ResolvedF64 ) ->
+      Some ResolvedF64
   | ( (Core.Add | Core.Subtract | Core.Multiply | Core.Divide | Core.Modulo),
       ResolvedFloat,
       ResolvedFloat ) ->
@@ -616,10 +629,32 @@ let resolved_arithmetic_binary_result op left right =
       Some ResolvedVecHole
   | _ -> None
 
+let rec resolved_contains_f64 = function
+  | ResolvedF64 -> true
+  | ResolvedPointer inner
+  | ResolvedCell inner
+  | ResolvedManaged (_, inner)
+  | ResolvedArray (inner, _) ->
+      resolved_contains_f64 inner
+  | ResolvedFunction (params, ret, _) ->
+      resolved_contains_f64 ret || List.exists resolved_contains_f64 params
+  | ResolvedNamed (_, args) -> List.exists resolved_contains_f64 args
+  | ResolvedInt _ | ResolvedFloat | ResolvedString | ResolvedVoid
+  | ResolvedVec _ | ResolvedMatrix _ | ResolvedVecHole | ResolvedMatrixHole
+  | ResolvedGenericParam _ ->
+      false
+
 let rec resolved_compatible actual expected =
   equal_resolved_type actual expected
   ||
   match (actual, expected) with
+  | ResolvedF64, ResolvedFloat -> false
+  | ( ( ResolvedPointer _ | ResolvedCell _ | ResolvedArray _
+      | ResolvedFunction _ | ResolvedNamed _ ),
+      _ )
+    when resolved_contains_f64 actual || resolved_contains_f64 expected ->
+      (* Scalar widening does not convert pointed-to storage or a callback ABI. *)
+      false
   | actual, expected
     when resolved_is_numeric actual && resolved_is_numeric expected ->
       true
@@ -773,6 +808,7 @@ and resolve_core_type type_env active subst loc (ty : Core.haven_type) =
   match ty.value with
   | Core.NumericType num -> Some (ResolvedInt (num.signedness, num.bits))
   | Core.FloatType -> Some ResolvedFloat
+  | Core.F64Type -> Some ResolvedF64
   | Core.StringType -> Some ResolvedString
   | Core.VoidType -> Some ResolvedVoid
   | Core.VecType vec -> Some (ResolvedVec vec)
@@ -839,7 +875,7 @@ and resolve_core_type type_env active subst loc (ty : Core.haven_type) =
 
 let rec resolved_default_constructible type_env = function
   | ResolvedNamed ("list", [ _ ]) | ResolvedNamed ("cstr", []) -> true
-  | ResolvedInt _ | ResolvedFloat | ResolvedString | ResolvedVoid
+  | ResolvedInt _ | ResolvedFloat | ResolvedF64 | ResolvedString | ResolvedVoid
   | ResolvedVec _ | ResolvedMatrix _ | ResolvedVecHole | ResolvedMatrixHole
   | ResolvedManaged _ | ResolvedPointer _ | ResolvedCell _ | ResolvedFunction _
     ->
@@ -869,6 +905,7 @@ let rec resolved_default_constructible type_env = function
 
 let wider_numeric_type loc (left : Core.haven_type) (right : Core.haven_type) =
   match (left.value, right.value) with
+  | Core.F64Type, _ | _, Core.F64Type -> f64_type loc
   | Core.FloatType, _ | _, Core.FloatType -> float_type loc
   | Core.NumericType a, Core.NumericType b ->
       let signedness =
@@ -950,8 +987,8 @@ let rec resolved_contains_ownership type_env active loc ty =
   match ty with
   | ResolvedManaged _ -> true
   | ResolvedPointer _ | ResolvedCell _ | ResolvedString | ResolvedInt _
-  | ResolvedFloat | ResolvedVoid | ResolvedVec _ | ResolvedMatrix _
-  | ResolvedVecHole | ResolvedMatrixHole | ResolvedFunction _
+  | ResolvedFloat | ResolvedF64 | ResolvedVoid | ResolvedVec _
+  | ResolvedMatrix _ | ResolvedVecHole | ResolvedMatrixHole | ResolvedFunction _
   | ResolvedGenericParam _ ->
       false
   | ResolvedArray (inner, _) ->

@@ -1,6 +1,35 @@
 open Test_support
 
 let run () =
+  let f64_source =
+    {|type Wide = f64;
+      type Samples = struct { f64[2] wide; float narrow; };
+      fn identity(f64 value) -> f64 { as<f64>(value) }
+      fn legacy(float value) -> float { value }
+      pub impure fn allocate() -> void { let values = new f64[2]; }
+      fn callback(Function<(f64) -> f64> fnptr, f64* input) -> f64;
+    |}
+  in
+  assert_parse_ok "f64 scalar and compound syntax" f64_source;
+  let format source =
+    Format.asprintf "%a" Haven_cst.Emit.emit_program
+      (Haven.Parser.parse_string source)
+  in
+  let formatted = format f64_source in
+  assert_true "f64 formatting retains primitive spelling"
+    (string_contains formatted "f64");
+  assert_true "f64 formatter roundtrip" (format formatted = formatted);
+  let core = parse_to_core formatted in
+  let identity = find_named_function "identity" core in
+  let legacy = find_named_function "legacy" core in
+  assert_true "f64 lowers distinctly from float"
+    (match identity.value.return_type with
+    | Some { value = Core.F64Type; _ } -> true
+    | _ -> false);
+  assert_true "float retains its existing type"
+    (match legacy.value.return_type with
+    | Some { value = Core.FloatType; _ } -> true
+    | _ -> false);
   List.iter
     (fun allocation ->
       let source =

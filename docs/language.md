@@ -253,7 +253,36 @@ For an unsigned integer, use a `u` prefix instead of `i`.
 
 ### Floats
 
-Use the type `float` for floating-point numbers.
+`float` is IEEE-754 binary32 (32-bit), matching C `float`. `f64` is IEEE-754
+binary64 (64-bit), matching C `double`. Existing vector and matrix components
+remain 32-bit `float`.
+
+A typed binding, parameter, return value, or aggregate field supplies precision
+to floating literals. Without such context, a floating literal remains `float`.
+Scalar arithmetic combining `float` and `f64` produces `f64`; widening an
+already-rounded `float` cannot recover its lost precision. Use an explicit
+`as<float>(value)` to narrow `f64` to `float`. Pointer and callback signatures
+must preserve the exact representation rather than converting their contents.
+
+```haven
+let f64 precise = 16777217.0;
+let float rounded = as<float>(precise); // 16777216.0
+let f64 widened = as<f64>(rounded);     // still 16777216.0
+```
+
+An explicit `as<f64>(16777217.0)` also gives the floating literal 64-bit
+precision. Casting an existing `float` widens its already-rounded value;
+casting an integer-only expression does not change its arithmetic:
+`as<f64>(1 / 2)` is `0.0`.
+
+Scalar floating `!=` and truthiness follow IEEE/C semantics: NaN is unequal
+to every value (including itself) and is truthy; both signed zeros are false.
+Ordered comparisons with NaN are false. This also corrects the previous
+ordered-not-equal handling for 32-bit `float`.
+
+`f64` works in arrays, struct fields, function signatures, and scalar operations.
+C `double` declarations imported with `cimport` use `f64`. C `long double` is
+not supported: its representation varies across targets.
 
 ### Vectors
 

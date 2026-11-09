@@ -1,6 +1,90 @@
 open Test_support
 
+let check_f64 () =
+  let positive =
+    parse_to_core
+      {|
+type Sample64 = struct { f64 value; f64[2] samples; };
+type Result64 = enum <T> { Ok(T), Error };
+pub fn generic64() -> Result64::<f64> { Result64::<f64>::Ok(1.000000000000001) }
+pub fn join64(float small, f64 wide, i32 choice) -> f64 {
+  let joined = match choice { 0 => small, _ => wide };
+  joined
+}
+pub fn arithmetic(f64 value, float small) -> f64 {
+  let f64 a = 1.000000000000001 + 0.000000000000001;
+  let f64 b = -1.000000000000001;
+  let f64 c = match 1 { 1 => 1.000000000000001, _ => 2.000000000000001 };
+  let Sample64 sample = { a, { b, c } };
+  value + (1.000000000000001 + 0.000000000000001) + sample.value + small
+}
+pub fn literal_cast() -> f64 { as<f64>(16777217.0 + 0.00000001) }
+pub fn integer_cast() -> f64 { as<f64>(1 / 2) }
+pub fn explicit_narrow(f64 value) -> float { as<float>(value) }
+pub fn explicit_widen(float value) -> f64 { as<f64>(value) }
+pub fn integer_then_widen() -> f64 { 1 << 2 }
+|}
+    |> Analysis.Pipeline.run_core
+  in
+  assert_no_diagnostics "f64 contexts typing" positive.typing.diagnostics;
+  assert_no_diagnostics "f64 contexts semantic" positive.semantic.diagnostics;
+  List.iter
+    (fun (label, source, category, needle) ->
+      let pipeline = parse_to_core source |> Analysis.Pipeline.run_core in
+      let diagnostics =
+        pipeline.typing.diagnostics @ pipeline.semantic.diagnostics
+      in
+      assert_true
+        (label ^ " diagnostic: "
+        ^ String.concat "; "
+            (List.map (fun (d : Analysis.diagnostic) -> d.message) diagnostics)
+        )
+        (List.exists
+           (fun (diagnostic : Analysis.diagnostic) ->
+             diagnostic.category = category
+             && string_contains diagnostic.message needle)
+           diagnostics))
+    [
+      ( "f64 scalar narrowing",
+        "pub fn f(f64 x) -> float { x }",
+        Analysis.Semantic,
+        "return" );
+      ( "f64 vector narrowing",
+        "pub fn f(f64 x) -> fvec2 { { x, x } }",
+        Analysis.TypeCheck,
+        "explicit cast" );
+      ( "f64 vector scaling",
+        "pub fn f(fvec2 x, f64 y) -> fvec2 { x * y }",
+        Analysis.Semantic,
+        "numeric operands" );
+      ( "f64 pointer representation",
+        "pub fn f(float* p) -> f64* { p }",
+        Analysis.Semantic,
+        "return" );
+      ( "f64 callback representation",
+        "pub fn f(Function<(float) -> float> p) -> Function<(f64) -> f64> { p }",
+        Analysis.Semantic,
+        "return" );
+      ( "f64 bitwise",
+        "pub fn f(f64 x) -> f64 { x & x }",
+        Analysis.Semantic,
+        "integer operands" );
+      ( "f64 pointer offset",
+        "pub fn f(i32* p, f64 offset) -> i32* { p + offset }",
+        Analysis.Semantic,
+        "numeric operands" );
+      ( "f64 vector literal",
+        "pub fn f(f64 x) -> fvec2 { Vec<x, x> }",
+        Analysis.TypeCheck,
+        "explicit cast" );
+      ( "f64 complement",
+        "pub fn f(f64 x) -> f64 { ~x }",
+        Analysis.Semantic,
+        "integer operand" );
+    ]
+
 let run () =
+  check_f64 ();
   let check_iteration_error label source category needle =
     let pipeline = parse_to_core source |> Analysis.Pipeline.run_core in
     let diagnostics =

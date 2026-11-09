@@ -48,6 +48,7 @@ and haven_type_desc =
   | VecHoleType
   | MatrixHoleType
   | FloatType
+  | F64Type
   | VoidType
   | StringType
   | CustomType of custom_type

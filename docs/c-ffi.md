@@ -7,7 +7,7 @@ the executable.
 
 ## Tested building blocks
 
-- C scalar integers and `float` (32-bit), including integer typedefs.
+- C scalar integers, `float` (32-bit), and `f64` (C `double`, 64-bit), including typedefs.
   Narrow integers use the target's extension convention on declarations,
   definitions, and direct/indirect calls: Apple AArch64 and x86 SysV extend
   at the call boundary; Linux AArch64 leaves extension to the callee.
@@ -16,13 +16,16 @@ the executable.
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
 - Variadic calls with default promotions: narrow integers become C `int`,
-  and Haven `float` becomes C `double` in the variadic tail only. This does
-  not make an explicitly declared `double` parameter supported.
+  and Haven `float` becomes C `double` in the variadic tail only. Promotion
+  leaves an existing `f64` unchanged. Explicit C `double` parameters and
+  returns use Haven `f64`.
 
 The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
-callbacks, and narrow scalar returns in both directions. Run it without the slower ownership/native suites:
+callbacks, narrow scalar returns in both directions, double precision,
+unsigned conversion boundaries, and NaN/signed-zero behavior. Run it without
+the slower ownership/native suites:
 
 ```sh
 cd src
@@ -34,10 +37,11 @@ With no suite arguments, the test executable still runs every suite, as does
 
 ## Representation limits
 
-`double` and `long double` are not Haven's 32-bit `float`. Declarations using
-those types are omitted rather than silently emitted with an incompatible
-signature. Use a small C wrapper accepting/returning `float`, with the explicit
-precision conversion in the wrapper, when that precision is adequate.
+C `double` maps to `f64`, including callbacks, pointer buffers, and ordinary
+record fields. `long double` remains unsupported because its representation
+varies by target; declarations using it are omitted rather than guessed.
+Use an explicit C wrapper converting to/from `double` when that precision is
+adequate.
 
 Unions, bitfields, flexible-array members, and explicitly packed/aligned
 records cannot be represented as ordinary Haven structs. They remain opaque:
@@ -61,3 +65,10 @@ binding source to help diagnose that boundary.
 Raw pointers do not transfer ownership. C must not retain a pointer into a
 managed allocation beyond its explicit lease; use the `unsafe with` rules in
 [collections and memory](collections-and-memory.md) when crossing that boundary.
+
+## Try a real C library
+
+[`examples/ffi/double_math.hv`](../examples/ffi/double_math.hv) imports the C
+math and stdio headers, calls `sqrt(double)`, and prints the difference between
+32-bit and 64-bit precision. Build it with `haven examples/ffi/double_math.hv
+-o /tmp/double_math` on macOS; add `--Xl -lm` on Linux.
