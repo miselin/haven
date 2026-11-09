@@ -1224,3 +1224,12 @@ For example, the following declarations declare the LLVM `sqrt` and `powi` intri
 pub fn __builtin_ipow(float x, i32 power) -> float intrinsic "llvm.powi" float, i32;
 pub fn __builtin_sqrtf(float x) -> float intrinsic "llvm.sqrt" float;
 ```
+
+### C variadic arguments
+
+The variadic tail of a C-style function call uses C default argument
+promotions: `float` becomes C `double`, and integer values narrower than 32
+bits become C `int` (signed values are sign-extended; unsigned values are
+zero-extended). Declared parameters keep their declared types. Wider integer
+arguments retain their widths, so the caller must still match the callee's
+format string or `va_arg` types.

@@ -2347,14 +2347,18 @@ and emit_call t (expr : Core.expression) (call : Core.call) =
            (fun index arg ->
              let arg_value = emit_expr t arg in
              let arg_resolved = expr_resolved_type t arg in
-             if
-               vararg
-               && index >= List.length params
-               && Analysis.equal_resolved_type arg_resolved
-                    Analysis.ResolvedFloat
-             then
-               Llvm.build_fpext arg_value (double_type t) "vararg.float"
-                 t.builder
+             if vararg && index >= List.length params then
+               (* C default argument promotions apply only to the variadic
+                  tail, not to declared parameters. All supported targets use
+                  a 32-bit C int, which can represent every i8/u8/i16/u16. *)
+               match arg_resolved with
+               | Analysis.ResolvedFloat ->
+                   Llvm.build_fpext arg_value (double_type t) "vararg.float"
+                     t.builder
+               | Analysis.ResolvedInt (_, bits) when bits < 32 ->
+                   emit_cast t arg_value arg_resolved
+                     (Analysis.ResolvedInt (Haven_token.Token.Signed, 32))
+               | _ -> arg_value
              else
                let expected =
                  match List.nth_opt params index with
