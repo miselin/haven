@@ -10,6 +10,8 @@
   test_llvm_ir
   test_parser
   test_rc
+  test_memory
+  test_collections
   test_src_ml)
  (link_flags :standard -cclib -L/opt/homebrew/lib)
  (libraries haven unix))

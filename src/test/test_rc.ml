@@ -47,12 +47,12 @@ let rc_cases =
     { name = "while"; expected_rc = 21 };
     { name = "enum_template"; expected_rc = 5 };
     { name = "sizeof"; expected_rc = 12 };
-    { name = "box"; expected_rc = 5 };
-    { name = "box_return"; expected_rc = 5 };
+    { name = "rc_alloc"; expected_rc = 5 };
+    { name = "rc_return"; expected_rc = 5 };
     { name = "fnptr"; expected_rc = 5 };
     { name = "until"; expected_rc = 10 };
-    { name = "box_store"; expected_rc = 10 };
-    { name = "box_pass"; expected_rc = 5 };
+    { name = "rc_store"; expected_rc = 10 };
+    { name = "rc_pass"; expected_rc = 5 };
     { name = "enum_template_multi"; expected_rc = 0 };
     { name = "struct_ret"; expected_rc = 6 };
     { name = "match_stmt"; expected_rc = 5 };
@@ -93,37 +93,6 @@ int sut_runtime_input(int value) {
 int sut_exit(int rc) {
   sut_rc = rc;
   return rc;
-}
-
-void *__haven_new_empty_box(int box_size) {
-  uint32_t *box = (uint32_t *)calloc(1, (size_t)box_size);
-  if (box != NULL) {
-    box[0] = 1;
-  }
-  return box;
-}
-
-void *__haven_new_box(void *payload, int box_size, int value_size) {
-  char *box = (char *)__haven_new_empty_box(box_size);
-  if (box != NULL && payload != NULL && value_size > 0) {
-    memcpy(box + (sizeof(uint32_t) * 4), payload, (size_t)value_size);
-  }
-  return box;
-}
-
-void __haven_box_ref(void *box) {
-  if (box != NULL) {
-    ((uint32_t *)box)[0] += 1;
-  }
-}
-
-void __haven_box_unref(void *box) {
-  if (box != NULL) {
-    uint32_t *header = (uint32_t *)box;
-    if (--header[0] == 0) {
-      free(box);
-    }
-  }
 }
 
 int main(void) {
@@ -261,7 +230,12 @@ let compile_case_to_object ~source ~output_path opt_level =
 
 let link_case_executable ~harness_obj ~sut_obj ~output_path =
   let linker_args =
-    [ harness_obj; sut_obj ]
+    [
+      "-std=c11";
+      harness_obj;
+      sut_obj;
+      Filename.concat (Filename.dirname harness_obj) "memory.c";
+    ]
     (* LLVM math intrinsics may lower to libm calls, especially at O0. *)
     @ (if Platform_defaults_common.is_linux_host () then [ "-no-pie"; "-lm" ]
        else [])
@@ -326,6 +300,9 @@ let run () =
       let harness_c = Filename.concat temp_dir "rc_harness.c" in
       let harness_obj = Filename.concat temp_dir "rc_harness.o" in
       Test_support.write_file harness_c runtime_harness_c;
+      Test_support.write_file
+        (Filename.concat temp_dir "memory.c")
+        Haven.Ast.Memory_runtime.source;
       require_success "compile rc harness"
         (run_command_capture ~prog:"cc"
            ~args:[ "-c"; harness_c; "-o"; harness_obj ]);

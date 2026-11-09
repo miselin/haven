@@ -1,3 +1,4 @@
+open Haven_token.Token
 open Analysis_types
 
 module Typing = struct
@@ -11,6 +12,7 @@ module Typing = struct
     functions : Core.function_decl String_map.t;
     mutable active_specializations : string list;
     target_profile : target_profile;
+    mutable current_return_type : resolved_ty option;
   }
 
   let add_diagnostic_with_category state category level loc message =
@@ -229,29 +231,40 @@ module Typing = struct
 
   let rec infer_block state env ?(result_expected : resolved_ty option = None)
       ~return_expected (block : Core.block) : expr_annotation =
+    let previous_return = state.current_return_type in
+    let return_expected =
+      match return_expected with
+      | None -> previous_return
+      | Some _ -> return_expected
+    in
+    state.current_return_type <- return_expected;
     let env = push_scope env in
     let env =
       List.fold_left
         (infer_statement state ~return_expected)
         env block.value.statements
     in
-    match block.value.result with
-    | Some expr ->
-        let expr_ann =
-          infer_value_expression state env ~expected_type:result_expected expr
-        in
-        {
-          inferred_type = expr_ann.inferred_type;
-          resolved_type = expr_ann.resolved_type;
-          metavar = expr_ann.metavar;
-        }
-    | None ->
-        let ty = void_type block.loc in
-        {
-          inferred_type = Some ty;
-          resolved_type = Some ResolvedVoid;
-          metavar = metavar_of_type ty;
-        }
+    let result =
+      match block.value.result with
+      | Some expr ->
+          let expr_ann =
+            infer_value_expression state env ~expected_type:result_expected expr
+          in
+          {
+            inferred_type = expr_ann.inferred_type;
+            resolved_type = expr_ann.resolved_type;
+            metavar = expr_ann.metavar;
+          }
+      | None ->
+          let ty = void_type block.loc in
+          {
+            inferred_type = Some ty;
+            resolved_type = Some ResolvedVoid;
+            metavar = metavar_of_type ty;
+          }
+    in
+    state.current_return_type <- previous_return;
+    result
 
   and infer_statement state ~return_expected env (stmt : Core.statement) : env =
     match stmt.value with
@@ -433,45 +446,79 @@ module Typing = struct
           annotation_of_resolved expr.loc expected_type
       | Core.Match match_expr ->
           infer_match state env ~expected_type expr.loc match_expr
-      | Core.BoxExpr inner -> (
-          let inner_expected =
-            match expected_type with
-            | Some (ResolvedBox inner) -> Some inner
-            | _ -> None
+      | Core.Memory mem ->
+          let operand =
+            Option.bind mem.value.operand (fun inner ->
+                let expected =
+                  match (mem.value.op, expected_type) with
+                  | Allocate (Manual, _), Some (ResolvedPointer ty) -> Some ty
+                  | ( Allocate (kind, _),
+                      Some (ResolvedManaged (expected_kind, ty)) )
+                    when kind = expected_kind ->
+                      Some ty
+                  | _ -> None
+                in
+                (infer_value_expression state env ~expected_type:expected inner)
+                  .resolved_type)
           in
-          let inner_ann =
-            infer_value_expression state env ~expected_type:inner_expected inner
+          let resolved =
+            match mem.value.op with
+            | Allocate (kind, _) ->
+                let allocated =
+                  match mem.value.ty with
+                  | Some ty ->
+                      resolve_core_type state.type_env [] [] expr.loc ty
+                  | None -> operand
+                in
+                Option.bind allocated (fun allocated ->
+                    Option.map
+                      (fun inner ->
+                        let inner =
+                          match (mem.value.ty, inner) with
+                          | Some _, ResolvedArray (element, _) -> element
+                          | _ -> inner
+                        in
+                        if kind = Manual then ResolvedPointer inner
+                        else ResolvedManaged (kind, inner))
+                      (Some allocated))
+            | Move -> operand
+            | Lease _ -> (
+                match operand with
+                | Some (ResolvedManaged ((Gc | Rc), inner))
+                  when Collection_types.is_text inner ->
+                    Some inner
+                | Some (ResolvedPointer inner)
+                  when Collection_types.is_text inner ->
+                    Some inner
+                | Some (ResolvedManaged ((Gc | Rc), inner)) ->
+                    Some (ResolvedPointer inner)
+                | _ -> None)
+            | Downgrade -> (
+                match operand with
+                | Some (ResolvedManaged (Rc, inner)) ->
+                    Some (ResolvedManaged (WeakRc, inner))
+                | _ -> None)
+            | Upgrade -> (
+                match operand with
+                | Some (ResolvedManaged (WeakRc, inner)) ->
+                    Some (ResolvedManaged (Rc, inner))
+                | _ -> None)
+            | Free | Collect | EndLease -> Some ResolvedVoid
           in
-          match inner_ann.resolved_type with
-          | Some inner_ty ->
-              let ty =
-                box_type expr.loc (core_type_of_resolved_ty expr.loc inner_ty)
-              in
-              {
-                inferred_type = Some ty;
-                resolved_type = Some (ResolvedBox inner_ty);
-                metavar = metavar_of_type ty;
-              }
-          | None ->
-              {
-                inferred_type = None;
-                resolved_type = None;
-                metavar = { unknown_metavar with classes = [ TypeClassBox ] };
-              })
-      | Core.BoxType ty ->
-          let core_ty = box_type expr.loc ty in
-          {
-            inferred_type = Some core_ty;
-            resolved_type =
-              Option.map
-                (fun ty -> ResolvedBox ty)
-                (resolve_core_type state.type_env [] [] expr.loc ty);
-            metavar = metavar_of_type core_ty;
-          }
-      | Core.BoxConstruct box ->
-          let core_ty = box_type expr.loc box.value.ty in
+          if resolved = None then
+            add_diagnostic state Error expr.loc
+              ("invalid operand for " ^ memory_operation_to_string mem.value.op);
+          annotation_of_resolved expr.loc resolved
+      | Core.ConstructAllocation allocation ->
+          let core_ty =
+            if allocation.value.kind = Manual then
+              pointer_type expr.loc allocation.value.ty
+            else
+              mk_type expr.loc
+                (Core.ManagedType (allocation.value.kind, allocation.value.ty))
+          in
           let resolved_inner =
-            resolve_core_type state.type_env [] [] expr.loc box.value.ty
+            resolve_core_type state.type_env [] [] expr.loc allocation.value.ty
           in
           let infer_constructor_args resolved_inner =
             let lifecycle_name =
@@ -479,66 +526,96 @@ module Typing = struct
               | ResolvedNamed (name, _) -> name
               | _ -> string_of_resolved_ty resolved_inner
             in
-            match lookup_type_lifecycle state.type_env lifecycle_name with
-            | Some { construct = Some fn_decl; _ } ->
-                let params = lifecycle_user_params fn_decl in
-                List.iteri
-                  (fun index (arg : Core.expression) ->
-                    let expected =
-                      nth_or_none
-                        (List.map
-                           (fun (param : Core.param) ->
-                             resolve_core_type state.type_env [] [] param.loc
-                               param.value.ty)
-                           params)
-                        index
-                    in
-                    ignore
-                      (infer_value_expression state env ~expected_type:expected
-                         arg))
-                  box.value.args;
-                if List.length params <> List.length box.value.args then
-                  add_diagnostic state Error expr.loc
-                    (Printf.sprintf
-                       "constructor for %s expects %d argument(s), but %d were \
-                        provided"
-                       (string_of_resolved_ty resolved_inner)
-                       (List.length params)
-                       (List.length box.value.args))
-            | _ ->
+            match resolved_inner with
+            | ResolvedNamed ("list", [ element ]) ->
                 List.iter
-                  (fun (arg : Core.expression) ->
-                    ignore (infer_value_expression state env arg))
-                  box.value.args;
-                if box.value.args <> [] then
+                  (fun arg ->
+                    let ann = infer_value_expression state env arg in
+                    match ann.resolved_type with
+                    | Some t
+                      when Option.fold ~none:false
+                             ~some:(equal_resolved_type element)
+                             (Collection_types.list_element t) ->
+                        ()
+                    | _ ->
+                        add_diagnostic state Error arg.loc
+                          "list clone requires an owner with the same element \
+                           type")
+                  allocation.value.args;
+                if List.length allocation.value.args > 1 then
                   add_diagnostic state Error expr.loc
-                    (Printf.sprintf "type %s does not define a constructor"
-                       (string_of_resolved_ty resolved_inner))
+                    "list construction accepts zero arguments or one clone \
+                     source"
+            | t when Collection_types.is_text t ->
+                List.iter
+                  (fun arg ->
+                    let ann =
+                      infer_value_expression state env ~expected_type:(Some t)
+                        arg
+                    in
+                    match ann.resolved_type with
+                    | Some source
+                      when Option.fold ~none:false ~some:(equal_resolved_type t)
+                             (Collection_types.text_value source) ->
+                        ()
+                    | _ ->
+                        add_diagnostic state Error arg.loc
+                          "text construction copies the same text type; use an \
+                           explicit UTF-8 conversion")
+                  allocation.value.args;
+                if List.length allocation.value.args > 1 then
+                  add_diagnostic state Error expr.loc
+                    "text construction accepts zero arguments or one text \
+                     source"
+            | _ -> (
+                match lookup_type_lifecycle state.type_env lifecycle_name with
+                | Some { construct = Some fn_decl; _ } ->
+                    let params = lifecycle_user_params fn_decl in
+                    List.iteri
+                      (fun index (arg : Core.expression) ->
+                        let expected =
+                          nth_or_none
+                            (List.map
+                               (fun (param : Core.param) ->
+                                 resolve_core_type state.type_env [] []
+                                   param.loc param.value.ty)
+                               params)
+                            index
+                        in
+                        ignore
+                          (infer_value_expression state env
+                             ~expected_type:expected arg))
+                      allocation.value.args;
+                    if List.length params <> List.length allocation.value.args
+                    then
+                      add_diagnostic state Error expr.loc
+                        (Printf.sprintf
+                           "constructor for %s expects %d argument(s), but %d \
+                            were provided"
+                           (string_of_resolved_ty resolved_inner)
+                           (List.length params)
+                           (List.length allocation.value.args))
+                | _ ->
+                    List.iter
+                      (fun (arg : Core.expression) ->
+                        ignore (infer_value_expression state env arg))
+                      allocation.value.args;
+                    if allocation.value.args <> [] then
+                      add_diagnostic state Error expr.loc
+                        (Printf.sprintf "type %s does not define a constructor"
+                           (string_of_resolved_ty resolved_inner)))
           in
           Option.iter infer_constructor_args resolved_inner;
           {
             inferred_type = Some core_ty;
-            resolved_type = Option.map (fun ty -> ResolvedBox ty) resolved_inner;
+            resolved_type =
+              Option.map
+                (fun ty ->
+                  if allocation.value.kind = Manual then ResolvedPointer ty
+                  else ResolvedManaged (allocation.value.kind, ty))
+                resolved_inner;
             metavar = metavar_of_type core_ty;
           }
-      | Core.Unbox inner -> (
-          let inner_ann = infer_expression state env inner in
-          match inner_ann.resolved_type with
-          | Some ty -> (
-              match ty with
-              | ResolvedBox inner_ty ->
-                  let core_ty =
-                    mk_type expr.loc
-                      (Core.CellType
-                         (core_type_of_resolved_ty expr.loc inner_ty))
-                  in
-                  {
-                    inferred_type = Some core_ty;
-                    resolved_type = Some (ResolvedCell inner_ty);
-                    metavar = metavar_of_type core_ty;
-                  }
-              | _ -> unknown_expr_annotation)
-          | None -> unknown_expr_annotation)
       | Core.Ref inner -> (
           let inner_ann = infer_expression state env inner in
           match inner_ann.resolved_type with
@@ -564,8 +641,8 @@ module Typing = struct
           match inner_ann.resolved_type with
           | Some ty -> (
               match ty with
+              | ResolvedManaged ((Gc | Rc), inner_ty)
               | ResolvedPointer inner_ty
-              | ResolvedBox inner_ty
               | ResolvedCell inner_ty ->
                   let core_ty = core_type_of_resolved_ty expr.loc inner_ty in
                   {
@@ -747,10 +824,23 @@ module Typing = struct
               };
           }
       | Core.String value ->
-          let ty = string_type loc in
+          let resolved =
+            match expected_type with
+            | Some (ResolvedNamed ("cstr", [])) -> Collection_types.cstr
+            | _ -> ResolvedString
+          in
+          if resolved = ResolvedString then
+            try ignore (Haven_token.Token.utf32_of_string value)
+            with Invalid_argument _ ->
+              add_diagnostic state Error loc
+                "str literals require valid Unicode scalars"
+          else if String.contains value '\000' then
+            add_diagnostic state Error loc
+              "cstr literals cannot contain embedded NUL";
+          let ty = core_type_of_resolved_ty loc resolved in
           {
             inferred_type = Some ty;
-            resolved_type = Some ResolvedString;
+            resolved_type = Some resolved;
             metavar =
               {
                 classes = [ TypeClassString ];
@@ -1381,6 +1471,18 @@ module Typing = struct
 
   and infer_call state env ~(expected_type : resolved_ty option) _loc
       (call : Core.call) : expr_annotation =
+    let infer_target () =
+      let annotation = infer_expression state env call.value.target in
+      match annotation.resolved_type with
+      | Some (ResolvedFunction _ as resolved) ->
+          (* Callable aliases and aggregate fields use their resolved signature. *)
+          record_expr state call.value.target
+            {
+              annotation with
+              inferred_type = Some (core_type_of_resolved_ty call.loc resolved);
+            }
+      | _ -> annotation
+    in
     let infer_args_with_expected ?(vararg = false) expected_args =
       List.iteri
         (fun index (expr : Core.expression) ->
@@ -1389,6 +1491,8 @@ module Typing = struct
             | Some _ as expected -> expected
             | None when vararg -> (
                 match expr.value with
+                | Core.Literal { value = Core.String _; _ } ->
+                    Some Collection_types.cstr
                 | Core.Literal { value = Core.Integer _; _ }
                 | Core.Unary
                     {
@@ -1493,7 +1597,71 @@ module Typing = struct
                   ~result_expected:return_expected ~return_expected body
             | None -> unknown_expr_annotation
     in
+    let builtin name =
+      let anns =
+        List.map (infer_value_expression state env) call.value.params
+      in
+      let actual =
+        List.map
+          (fun (a : expr_annotation) ->
+            Option.value ~default:ResolvedVoid a.resolved_type)
+          anns
+      in
+      let first = match actual with x :: _ -> x | _ -> ResolvedVoid in
+      let integer = ResolvedInt (Unsigned, 64) in
+      let boolean = ResolvedInt (Unsigned, 1) in
+      let signature =
+        match Collection_types.conversion name with
+        | Some (kind, _, encoding) ->
+            let expected =
+              if encoding = 1 then Collection_types.cstr else ResolvedString
+            in
+            let source =
+              match Collection_types.text_value first with
+              | Some t when equal_resolved_type t expected -> first
+              | _ -> expected
+            in
+            let result =
+              if encoding = 1 then ResolvedString else Collection_types.cstr
+            in
+            Some
+              ( [ source ],
+                if kind = Manual then ResolvedPointer result
+                else ResolvedManaged (kind, result) )
+        | None -> (
+            match
+              ( name,
+                Collection_types.list_element first,
+                Collection_types.text_value first )
+            with
+            | "length", Some _, _ | "length", _, Some _ ->
+                Some ([ first ], integer)
+            | "append", Some element, _ -> Some ([ first; element ], boolean)
+            | "reserve", Some _, _ -> Some ([ first; integer ], boolean)
+            | "set", Some element, _ ->
+                Some ([ first; integer; element ], boolean)
+            | "get_or", Some element, _ ->
+                Some ([ first; integer; element ], element)
+            | _ -> None)
+      in
+      match signature with
+      | None ->
+          add_diagnostic state Error call.loc
+            "invalid collection operation or operand";
+          unknown_expr_annotation
+      | Some (params, result) ->
+          infer_args_with_expected (List.map Option.some params);
+          let fn = ResolvedFunction (params, result, false) in
+          ignore
+            (record_expr state call.value.target
+               (annotation_of_resolved call.loc (Some fn)));
+          annotation_of_resolved call.loc (Some result)
+    in
     match call.value.target.value with
+    | Core.Identifier id
+      when Collection_types.is_builtin id.value
+           && lookup_function state id.value = None ->
+        builtin id.value
     | Core.Identifier id -> (
         match expected_enum_variant state call.loc expected_type id.value with
         | Some (_, payload_tys) -> (
@@ -1505,7 +1673,7 @@ module Typing = struct
             | Some fn_decl when function_has_specialization_param fn_decl ->
                 infer_specialized_function_call fn_decl
             | _ -> (
-                let target_ann = infer_expression state env call.value.target in
+                let target_ann = infer_target () in
                 match target_ann.inferred_type with
                 | Some ty -> (
                     match ty.value with
@@ -1526,7 +1694,7 @@ module Typing = struct
                     | _ -> unknown_expr_annotation)
                 | None -> unknown_expr_annotation)))
     | _ -> (
-        let target_ann = infer_expression state env call.value.target in
+        let target_ann = infer_target () in
         match (call.value.target.value, target_ann.resolved_type) with
         | Core.Literal literal, Some enum_ty -> (
             match literal.value with
@@ -1586,6 +1754,13 @@ module Typing = struct
          ~expected_type:(Some (ResolvedInt (Unsigned, 32)))
          index.value.index);
     match (target_ann.inferred_type, target_ann.resolved_type) with
+    | _, Some target when Collection_types.list_element target <> None ->
+        annotation_of_resolved index.loc (Collection_types.list_element target)
+    | _, Some target when Collection_types.text_value target <> None ->
+        let text = Option.get (Collection_types.text_value target) in
+        annotation_of_resolved index.loc
+          (Some
+             (ResolvedInt (Unsigned, if text = ResolvedString then 32 else 8)))
     | Some ty, _ -> (
         match ty.value with
         | Core.ArrayType arr ->
@@ -1596,7 +1771,9 @@ module Typing = struct
                   arr.value.element;
               metavar = metavar_of_type arr.value.element;
             }
-        | Core.PointerType inner | Core.BoxType inner | Core.CellType inner ->
+        | Core.ManagedType ((Gc | Rc), inner)
+        | Core.PointerType inner
+        | Core.CellType inner ->
             {
               inferred_type = Some inner;
               resolved_type =
@@ -1639,8 +1816,8 @@ module Typing = struct
     | ( None,
         Some
           ( ResolvedArray (inner, _)
+          | ResolvedManaged ((Gc | Rc), inner)
           | ResolvedPointer inner
-          | ResolvedBox inner
           | ResolvedCell inner ) ) ->
         let ty = core_type_of_resolved_ty index.loc inner in
         {
@@ -1689,8 +1866,10 @@ module Typing = struct
       match (pointee_target, target_ann.resolved_type) with
       | false, Some resolved -> Some resolved
       | ( true,
-          Some (ResolvedPointer inner | ResolvedBox inner | ResolvedCell inner)
-        ) ->
+          Some
+            ( ResolvedManaged ((Gc | Rc), inner)
+            | ResolvedPointer inner
+            | ResolvedCell inner ) ) ->
           Some inner
       | _ -> None
     in
@@ -1734,6 +1913,7 @@ module Typing = struct
       functions = collect_functions program.program;
       active_specializations = [];
       target_profile;
+      current_return_type = None;
     }
 
   let globals_env state = [ state.globals ]

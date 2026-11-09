@@ -80,8 +80,9 @@ let rec pp_surface_type fmt (ty : Surface.haven_type) =
         (if fn.value.vararg then "VA" else "")
         (pp_print_list ~pp_sep pp_surface_type)
         fn.value.param_types pp_surface_type fn.value.return_type
+  | ManagedType (kind, inner) ->
+      fprintf fmt "%s%a*" (memory_kind_to_string kind) pp_surface_type inner
   | PointerType inner -> fprintf fmt "Pointer<%a>" pp_surface_type inner
-  | BoxType inner -> fprintf fmt "Box<%a>" pp_surface_type inner
   | ArrayType arr ->
       fprintf fmt "Array<%a, %a>" pp_surface_literal arr.value.count
         pp_surface_type arr.value.element
@@ -165,9 +166,12 @@ and pp_surface_expression fmt (expr : Surface.expression) =
         m.value.expr
         (pp_print_list ~pp_sep pp_surface_match_arm)
         m.value.arms
-  | BoxExpr inner -> fprintf fmt "BoxExpr(%a)" pp_surface_expression inner
-  | BoxType ty -> fprintf fmt "BoxType(%a)" pp_surface_type ty
-  | Unbox inner -> fprintf fmt "Unbox(%a)" pp_surface_expression inner
+  | Memory mem ->
+      fprintf fmt "%s" (memory_operation_to_string mem.value.op);
+      Option.iter
+        (fun e -> fprintf fmt "(%a)" pp_surface_expression e)
+        mem.value.operand
+  | With _ -> fprintf fmt "With(...)"
   | Ref inner -> fprintf fmt "Ref(%a)" pp_surface_expression inner
   | Load inner -> fprintf fmt "Load(%a)" pp_surface_expression inner
   | Call call ->
@@ -364,8 +368,9 @@ let rec pp_core_type fmt (ty : Core.haven_type) =
         (if fn.value.vararg then "VA" else "")
         (pp_print_list ~pp_sep pp_core_type)
         fn.value.param_types pp_core_type fn.value.return_type
+  | ManagedType (kind, inner) ->
+      fprintf fmt "%s%a*" (memory_kind_to_string kind) pp_core_type inner
   | PointerType inner -> fprintf fmt "Pointer<%a>" pp_core_type inner
-  | BoxType inner -> fprintf fmt "Box<%a>" pp_core_type inner
   | ArrayType arr ->
       fprintf fmt "Array<%a, %a>" pp_core_literal arr.value.count pp_core_type
         arr.value.element
@@ -431,13 +436,15 @@ and pp_core_expression fmt (expr : Core.expression) =
         m.value.expr
         (pp_print_list ~pp_sep pp_core_match_arm)
         m.value.arms
-  | BoxExpr inner -> fprintf fmt "BoxExpr(%a)" pp_core_expression inner
-  | BoxType ty -> fprintf fmt "BoxType(%a)" pp_core_type ty
-  | BoxConstruct box ->
-      fprintf fmt "BoxConstruct(%a, %a)" pp_core_type box.value.ty
+  | Memory mem ->
+      fprintf fmt "%s" (memory_operation_to_string mem.value.op);
+      Option.iter
+        (fun e -> fprintf fmt "(%a)" pp_core_expression e)
+        mem.value.operand
+  | ConstructAllocation allocation ->
+      fprintf fmt "ConstructAllocation(%a, %a)" pp_core_type allocation.value.ty
         (pp_print_list ~pp_sep pp_core_expression)
-        box.value.args
-  | Unbox inner -> fprintf fmt "Unbox(%a)" pp_core_expression inner
+        allocation.value.args
   | Ref inner -> fprintf fmt "Ref(%a)" pp_core_expression inner
   | Load inner -> fprintf fmt "Load(%a)" pp_core_expression inner
   | Call call ->

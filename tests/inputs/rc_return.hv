@@ -1,0 +1,14 @@
+type Thing = struct {
+    rc i32* boxed;
+    i32 tag;
+};
+
+impure fn new_boxed() -> rc i32* {
+    rc new (as<i32>(5))
+}
+
+pub impure fn sut() -> i32 {
+    let mut Thing t = { new_boxed(), 0 };
+    let mut b = rc new (t);
+    load b->boxed
+}

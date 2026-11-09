@@ -80,8 +80,10 @@ module Specialize = struct
     | ResolvedFloat -> "float"
     | ResolvedString -> "str"
     | ResolvedVoid -> "void"
+    | ResolvedManaged (kind, inner) ->
+        sanitize_name (Haven_token.Token.memory_kind_to_string kind)
+        ^ resolved_name inner
     | ResolvedPointer inner -> "ptr_" ^ resolved_name inner
-    | ResolvedBox inner -> "box_" ^ resolved_name inner
     | ResolvedCell inner -> "cell_" ^ resolved_name inner
     | ResolvedArray (inner, count) ->
         Printf.sprintf "arr%d_%s" count (resolved_name inner)
@@ -301,32 +303,39 @@ module Specialize = struct
                   };
               };
         }
-    | Core.BoxExpr inner ->
-        {
-          expr with
-          value = Core.BoxExpr (rewrite_expression state annotations inner);
-        }
-    | Core.BoxConstruct box ->
+    | Core.Memory mem ->
         {
           expr with
           value =
-            Core.BoxConstruct
+            Core.Memory
               {
-                box with
+                mem with
                 value =
                   {
-                    box.value with
-                    args =
-                      List.map
+                    mem.value with
+                    operand =
+                      Option.map
                         (rewrite_expression state annotations)
-                        box.value.args;
+                        mem.value.operand;
                   };
               };
         }
-    | Core.Unbox inner ->
+    | Core.ConstructAllocation allocation ->
         {
           expr with
-          value = Core.Unbox (rewrite_expression state annotations inner);
+          value =
+            Core.ConstructAllocation
+              {
+                allocation with
+                value =
+                  {
+                    allocation.value with
+                    args =
+                      List.map
+                        (rewrite_expression state annotations)
+                        allocation.value.args;
+                  };
+              };
         }
     | Core.Ref inner ->
         {
@@ -453,9 +462,7 @@ module Specialize = struct
               value
         in
         { expr with value = Core.Literal { literal with value } }
-    | Core.Identifier _ | Core.SizeType _ | Core.Nil | Core.Zero
-    | Core.BoxType _ ->
-        expr
+    | Core.Identifier _ | Core.SizeType _ | Core.Nil | Core.Zero -> expr
 
   and rewrite_call state annotations (expr : Core.expression) (call : Core.call)
       =

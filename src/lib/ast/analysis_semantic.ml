@@ -459,6 +459,7 @@ module Semantic = struct
         in
         let pointer_numeric_pair =
           match (left_resolved, right_resolved) with
+          | Some (ResolvedFunction _), _ | _, Some (ResolvedFunction _) -> false
           | Some left, Some right ->
               (resolved_is_pointerish left && resolved_is_numeric right)
               || (resolved_is_numeric left && resolved_is_pointerish right)
@@ -621,17 +622,10 @@ module Semantic = struct
                 | Core.PatternDefault | Core.PatternLiteral _ -> ())
               match_expr.value.arms
         | _ -> ())
-    | Core.BoxExpr inner -> check_expression state env loop_depth inner
-    | Core.BoxConstruct box ->
-        List.iter (check_expression state env loop_depth) box.value.args
-    | Core.Unbox inner -> (
-        check_expression state env loop_depth inner;
-        match expr_resolved_type state inner with
-        | Some (ResolvedBox _) -> ()
-        | Some _ ->
-            add_diagnostic state Error expr.loc
-              "unbox can only be used with boxed types"
-        | None -> ())
+    | Core.Memory mem ->
+        Option.iter (check_expression state env loop_depth) mem.value.operand
+    | Core.ConstructAllocation allocation ->
+        List.iter (check_expression state env loop_depth) allocation.value.args
     | Core.Ref inner ->
         check_expression state env loop_depth inner;
         if not (is_lvalue inner) then
@@ -640,15 +634,39 @@ module Semantic = struct
     | Core.Load inner -> (
         check_expression state env loop_depth inner;
         match expr_resolved_type state inner with
-        | Some (ResolvedPointer _ | ResolvedBox _ | ResolvedCell _) -> ()
+        | Some (ResolvedManaged (_, _) | ResolvedPointer _ | ResolvedCell _) ->
+            ()
         | Some _ ->
             add_diagnostic state Error expr.loc
               "load expression must resolve to a pointer-like reference"
         | None -> ())
-    | Core.BoxType _ -> ()
     | Core.Call call -> (
         check_expression state env loop_depth call.value.target;
         List.iter (check_expression state env loop_depth) call.value.params;
+        (match call.value.target.value with
+        | Core.Identifier id -> (
+            match lookup_function state id.value with
+            | Some fn
+              when fn.value.vararg && fn.value.definition = None
+                   && fn.value.intrinsic = None ->
+                List.iteri
+                  (fun i arg ->
+                    if i >= List.length fn.value.params.value.params then
+                      match expr_resolved_type state arg with
+                      | Some t
+                        when t = ResolvedString
+                             || Collection_types.owner t <> None
+                             ||
+                             match t with
+                             | ResolvedManaged _ -> true
+                             | _ -> false ->
+                          add_diagnostic state Error arg.loc
+                            "foreign variadic text arguments require cstr \
+                             bytes; convert and lease owned text explicitly"
+                      | _ -> ())
+                  call.value.params
+            | _ -> ())
+        | _ -> ());
         (match
            (call.value.target.value, expr_annotation state call.value.target)
          with
@@ -893,7 +911,7 @@ module Semantic = struct
           match expr_annotation state field.value.target with
           | Some { inferred_type = Some ty; _ } -> (
               match ty.value with
-              | Core.PointerType _ | Core.BoxType _ | Core.CellType _ -> ()
+              | Core.ManagedType _ | Core.PointerType _ | Core.CellType _ -> ()
               | _ ->
                   add_diagnostic state Error field.loc
                     "arrow field access requires a pointer-like target")
@@ -949,13 +967,18 @@ module Semantic = struct
           add_diagnostic state Error expr.loc
             "mutation is statement-only and cannot be used as a value";
         (match expr_annotation state write.value.target with
-        | Some { resolved_type = Some resolved; _ } ->
-            if not (resolved_is_pointerish resolved) then
-              add_diagnostic state Error expr.loc
-                "mutation requires a pointer-like target"
+        | Some { resolved_type = Some resolved; _ } -> (
+            match resolved with
+            | ResolvedManaged ((Gc | Rc), _)
+            | ResolvedPointer _ | ResolvedCell _ ->
+                ()
+            | _ ->
+                add_diagnostic state Error expr.loc
+                  "mutation requires a raw pointer, cell, or strong GC/RC \
+                   handle")
         | Some { inferred_type = Some ty; _ } -> (
             match ty.value with
-            | Core.PointerType _ | Core.BoxType _ | Core.CellType _ -> ()
+            | Core.ManagedType _ | Core.PointerType _ | Core.CellType _ -> ()
             | _ ->
                 add_diagnostic state Error expr.loc
                   "mutation requires a pointer-like target")
@@ -964,17 +987,26 @@ module Semantic = struct
            ( expr_annotation state write.value.target,
              expr_annotation state write.value.value )
          with
-        | ( Some { resolved_type = Some (ResolvedPointer expected); _ },
+        | ( Some
+              {
+                resolved_type = Some (ResolvedManaged ((Gc | Rc), expected));
+                _;
+              },
             Some { resolved_type = Some actual; _ } )
-        | ( Some { resolved_type = Some (ResolvedBox expected); _ },
+        | ( Some { resolved_type = Some (ResolvedPointer expected); _ },
             Some { resolved_type = Some actual; _ } )
         | ( Some { resolved_type = Some (ResolvedCell expected); _ },
             Some { resolved_type = Some actual; _ } )
           when not (resolved_compatible actual expected) ->
             add_diagnostic state Error write.value.value.loc
               "mutation value type does not match the pointed-to type"
+        | ( Some
+              {
+                resolved_type = Some (ResolvedManaged ((Gc | Rc), expected));
+                _;
+              },
+            _ )
         | Some { resolved_type = Some (ResolvedPointer expected); _ }, _
-        | Some { resolved_type = Some (ResolvedBox expected); _ }, _
         | Some { resolved_type = Some (ResolvedCell expected); _ }, _ -> (
             match write.value.value.value with
             | Core.Initializer init ->
@@ -984,8 +1016,9 @@ module Semantic = struct
         | _ -> ());
         if write.value.value.value = Core.Nil then
           match expr_annotation state write.value.target with
+          | Some
+              { resolved_type = Some (ResolvedManaged ((Gc | Rc), inner)); _ }
           | Some { resolved_type = Some (ResolvedPointer inner); _ }
-          | Some { resolved_type = Some (ResolvedBox inner); _ }
           | Some { resolved_type = Some (ResolvedCell inner); _ }
             when resolved_is_pointerish inner ->
               ()

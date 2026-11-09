@@ -1,3 +1,4 @@
+open Haven_token.Token
 open Haven_core
 module Core = Core_ast
 module Analysis = Analysis
@@ -41,22 +42,11 @@ type function_state = {
   return_slot : Llvm.llvalue option;
   return_resolved_type : Analysis.resolved_ty;
   mutable scopes : symbol String_map.t list;
-  mutable defer_exprs_rev : Core.expression list;
-  mutable loop_stack : (Llvm.llbasicblock * Llvm.llbasicblock) list;
+  mutable defer_scopes : (Core.expression * symbol String_map.t list) list list;
+  mutable loop_stack : (Llvm.llbasicblock * Llvm.llbasicblock * int) list;
   mutable emitting_defers : bool;
-}
-
-type preamble = {
-  new_empty_box : Llvm.llvalue;
-  new_empty_box_ty : Llvm.lltype;
-  new_box : Llvm.llvalue;
-  new_box_ty : Llvm.lltype;
-  box_ref : Llvm.llvalue;
-  box_ref_ty : Llvm.lltype;
-  box_unref : Llvm.llvalue;
-  box_unref_ty : Llvm.lltype;
-  free : Llvm.llvalue;
-  free_ty : Llvm.lltype;
+  (* In-flight dereferences survive their expression and nonlocal exits. *)
+  mutable guard_frames : (int * (memory_kind * Llvm.llvalue) list ref) list;
 }
 
 type global_init = { decl : Core.var_decl; storage : Llvm.llvalue }
@@ -68,18 +58,18 @@ type t = {
   builder : Llvm.llbuilder;
   target_machine : Llvm_target.TargetMachine.t;
   data_layout : Llvm_target.DataLayout.t;
-  preamble : preamble option;
+  preamble : unit option;
   type_env : Analysis.type_env;
   expr_annotations : (string, Analysis.expr_annotation) Hashtbl.t;
   binding_annotations : (string, Analysis.binding_annotation) Hashtbl.t;
   struct_types : (string, Llvm.lltype) Hashtbl.t;
   enum_types : (string, Llvm.lltype) Hashtbl.t;
-  box_types : (string, Llvm.lltype) Hashtbl.t;
   functions : (string, symbol) Hashtbl.t;
   globals : (string, symbol) Hashtbl.t;
   mutable current_function : function_state option;
   mutable next_string_id : int;
   mutable global_inits_rev : global_init list;
+  owned_storage : (string, Llvm.llvalue) Hashtbl.t;
   ownership_target_storage : (string, Llvm.llvalue) Hashtbl.t;
 }
 
@@ -118,8 +108,9 @@ let rec mangle_resolved_ty = function
   | ResolvedFloat -> "f32"
   | ResolvedString -> "str"
   | ResolvedVoid -> "void"
+  | ResolvedManaged (kind, inner) ->
+      sanitize_name (memory_kind_to_string kind) ^ mangle_resolved_ty inner
   | ResolvedPointer inner -> "ptr." ^ mangle_resolved_ty inner
-  | ResolvedBox inner -> "box." ^ mangle_resolved_ty inner
   | ResolvedCell inner -> "cell." ^ mangle_resolved_ty inner
   | ResolvedArray (inner, count) ->
       Printf.sprintf "array.%d.%s" count (mangle_resolved_ty inner)
@@ -147,13 +138,16 @@ let current_scopes t = (current_function t).scopes
 
 let push_scope t =
   let fn = current_function t in
-  fn.scopes <- String_map.empty :: fn.scopes
+  fn.scopes <- String_map.empty :: fn.scopes;
+  fn.defer_scopes <- [] :: fn.defer_scopes
 
 let pop_scope t =
   let fn = current_function t in
   match fn.scopes with
   | [] -> fail "internal codegen error: no scope to pop"
-  | _ :: rest -> fn.scopes <- rest
+  | _ :: rest ->
+      fn.scopes <- rest;
+      fn.defer_scopes <- List.tl fn.defer_scopes
 
 let add_symbol t name symbol =
   let fn = current_function t in
@@ -265,12 +259,26 @@ let declare_function_if_missing t name fn_ty =
   | Some fn -> fn
   | None -> Llvm.declare_function name fn_ty t.llmodule
 
+let sequence_type t =
+  Llvm.struct_type t.context
+    [|
+      ptr_type t;
+      i64_type t;
+      i64_type t;
+      i64_type t;
+      i64_type t;
+      ptr_type t;
+      ptr_type t;
+      i32_type t;
+    |]
+
 let rec llvm_type_of_resolved t ?loc = function
   | Analysis.ResolvedInt (_, bits) -> Llvm.integer_type t.context bits
   | ResolvedFloat -> float_type t
   | ResolvedString -> ptr_type t
   | ResolvedVoid -> void_type t
-  | ResolvedPointer _ | ResolvedBox _ | ResolvedCell _ | ResolvedFunction _ ->
+  | ResolvedManaged _ | ResolvedPointer _ | ResolvedCell _ | ResolvedFunction _
+    ->
       ptr_type t
   | ResolvedArray (inner, count) ->
       Llvm.array_type (llvm_type_of_resolved t ?loc inner) count
@@ -286,6 +294,8 @@ let rec llvm_type_of_resolved t ?loc = function
 
 and llvm_named_type t ?loc (resolved : Analysis.resolved_ty) =
   match resolved with
+  | Analysis.ResolvedNamed ("cstr", []) -> ptr_type t
+  | Analysis.ResolvedNamed ("list", [ _ ]) -> sequence_type t
   | Analysis.ResolvedNamed (name, _args) -> (
       match Analysis.lookup_named_type t.type_env name with
       | Some (Analysis.TypeStruct (decl, _)) ->
@@ -519,39 +529,7 @@ let declare_runtime_function llmodule name return_ty param_tys =
   Llvm.set_function_call_conv Llvm.CallConv.c fn;
   (fn, fn_ty)
 
-let create_preamble context llmodule =
-  let ptr_type = Llvm.pointer_type context in
-  let i32_type = Llvm.i32_type context in
-  let void_type = Llvm.void_type context in
-  let new_empty_box, new_empty_box_ty =
-    declare_runtime_function llmodule "__haven_new_empty_box" ptr_type
-      [ i32_type ]
-  in
-  let new_box, new_box_ty =
-    declare_runtime_function llmodule "__haven_new_box" ptr_type
-      [ ptr_type; i32_type; i32_type ]
-  in
-  let box_ref, box_ref_ty =
-    declare_runtime_function llmodule "__haven_box_ref" void_type [ ptr_type ]
-  in
-  let box_unref, box_unref_ty =
-    declare_runtime_function llmodule "__haven_box_unref" void_type [ ptr_type ]
-  in
-  let free, free_ty =
-    declare_runtime_function llmodule "free" void_type [ ptr_type ]
-  in
-  {
-    new_empty_box;
-    new_empty_box_ty;
-    new_box;
-    new_box_ty;
-    box_ref;
-    box_ref_ty;
-    box_unref;
-    box_unref_ty;
-    free;
-    free_ty;
-  }
+let create_preamble _context _llmodule = ()
 
 let target_codegen_opt_level = function
   | O0 -> Llvm_target.CodeGenOptLevel.None
@@ -602,12 +580,12 @@ let create_context ?(options = default_codegen_options)
     binding_annotations = pipeline.typing.annotations.bindings;
     struct_types = Hashtbl.create 32;
     enum_types = Hashtbl.create 32;
-    box_types = Hashtbl.create 32;
     functions = Hashtbl.create 64;
     globals = Hashtbl.create 64;
     current_function = None;
     next_string_id = 0;
     global_inits_rev = [];
+    owned_storage = Hashtbl.create 32;
     ownership_target_storage = Hashtbl.create 32;
   }
 
@@ -647,6 +625,40 @@ let create_string_literal t value =
   Llvm.set_global_constant true global;
   let zero = Llvm.const_int (i32_type t) 0 in
   Llvm.const_in_bounds_gep (Llvm.type_of init) global [| zero; zero |]
+
+let create_unicode_string_literal t value =
+  let scalars = Haven_token.Token.utf32_of_string value in
+  let n = t.next_string_id in
+  t.next_string_id <- n + 1;
+  let data =
+    Llvm.const_array (i32_type t)
+      (Array.of_list (List.map (const_i32 t) scalars))
+  in
+  let global =
+    Llvm.define_global (Printf.sprintf ".str.scalars.%d" n) data t.llmodule
+  in
+  Llvm.set_linkage Llvm.Linkage.Private global;
+  Llvm.set_global_constant true global;
+  let count = Llvm.const_int (i64_type t) (List.length scalars) in
+  let init =
+    Llvm.const_struct t.context
+      [|
+        global;
+        count;
+        count;
+        Llvm.const_int (i64_type t) 4;
+        Llvm.const_int (i64_type t) 4;
+        Llvm.const_null (ptr_type t);
+        Llvm.const_null (ptr_type t);
+        const_i32 t (-1);
+      |]
+  in
+  let descriptor =
+    Llvm.define_global (Printf.sprintf ".str.text.%d" n) init t.llmodule
+  in
+  Llvm.set_linkage Llvm.Linkage.Private descriptor;
+  Llvm.set_global_constant true descriptor;
+  descriptor
 
 let constant_is_signed = function
   | Analysis.ResolvedInt (Haven_token.Token.Signed, _) -> true
@@ -749,6 +761,8 @@ and constant_of_literal t loc resolved (lit : Core.literal) =
   | Core.Char value, Analysis.ResolvedInt (_, bits) ->
       Some (Llvm.const_int (Llvm.integer_type t.context bits) (Char.code value))
   | Core.String value, Analysis.ResolvedString ->
+      Some (create_unicode_string_literal t value)
+  | Core.String value, Analysis.ResolvedNamed ("cstr", []) ->
       Some (create_string_literal t value)
   | Core.Enum enum_lit, Analysis.ResolvedNamed _ ->
       constant_of_enum_literal t loc resolved enum_lit
@@ -893,11 +907,6 @@ let emit_cast t value source target =
         fail "unsupported cast from %s to %s during LLVM lowering"
           (mangle_resolved_ty source)
           (mangle_resolved_ty target)
-
-let emit_box_ref t box =
-  let preamble = require_preamble t "box retain/release" in
-  ignore
-    (Llvm.build_call preamble.box_ref_ty preamble.box_ref [| box |] "" t.builder)
 
 let lookup_lifecycle t = function
   | Analysis.ResolvedNamed (name, _) ->
@@ -1062,9 +1071,6 @@ let rec emit_default_initialize_storage ?(run_constructor = true) t resolved
 
 and emit_recursive_destruct_on_storage t resolved storage =
   match resolved with
-  | Analysis.ResolvedBox inner ->
-      let box = Llvm.build_load (ptr_type t) storage "box.handle" t.builder in
-      emit_box_unref t inner box
   | Analysis.ResolvedArray (inner, count) ->
       for index = count - 1 downto 0 do
         let zero = Llvm.const_int (i32_type t) 0 in
@@ -1106,56 +1112,6 @@ and emit_recursive_destruct_on_storage t resolved storage =
       | None -> ())
   | _ -> ()
 
-and emit_box_unref t inner box =
-  let preamble = require_preamble t "box retain/release" in
-  if
-    Analysis.resolved_contains_box_ownership t.type_env [] dummy_loc inner
-    || resolved_has_destructor_hook t inner
-  then (
-    let fn = current_function t in
-    let done_block =
-      Llvm.append_block t.context "box.release.done" fn.fn_value
-    in
-    let release_block = Llvm.append_block t.context "box.release" fn.fn_value in
-    let keep_block = Llvm.append_block t.context "box.keep" fn.fn_value in
-    let box_is_null = Llvm.build_is_null box "box.isnull" t.builder in
-    ignore (Llvm.build_cond_br box_is_null done_block release_block t.builder);
-    Llvm.position_at_end release_block t.builder;
-    let rc_ptr = Llvm.build_pointercast box (ptr_type t) "box.rc" t.builder in
-    let rc = Llvm.build_load (i32_type t) rc_ptr "box.rc.value" t.builder in
-    let new_rc =
-      Llvm.build_sub rc (Llvm.const_int (i32_type t) 1) "box.rc.dec" t.builder
-    in
-    ignore (Llvm.build_store new_rc rc_ptr t.builder);
-    let rc_is_zero =
-      Llvm.build_icmp Llvm.Icmp.Eq new_rc
-        (Llvm.const_int (i32_type t) 0)
-        "box.rc.zero" t.builder
-    in
-    ignore (Llvm.build_cond_br rc_is_zero keep_block done_block t.builder);
-    Llvm.position_at_end keep_block t.builder;
-    let box_raw = Llvm.build_pointercast box (ptr_type t) "box.raw" t.builder in
-    let payload_raw =
-      Llvm.build_in_bounds_gep (i8_type t) box_raw
-        [| const_i32 t 16 |]
-        "box.payload.raw" t.builder
-    in
-    let payload_ptr =
-      Llvm.build_pointercast payload_raw (ptr_type t) "box.payload" t.builder
-    in
-    emit_recursive_destruct_on_storage t inner payload_ptr;
-    let free_fn_ty = Llvm.function_type (void_type t) [| ptr_type t |] in
-    let free_fn = Llvm.declare_function "free" free_fn_ty t.llmodule in
-    Llvm.set_linkage Llvm.Linkage.External free_fn;
-    Llvm.set_function_call_conv Llvm.CallConv.c free_fn;
-    ignore (Llvm.build_call free_fn_ty free_fn [| box |] "" t.builder);
-    ignore (Llvm.build_br done_block t.builder);
-    Llvm.position_at_end done_block t.builder)
-  else
-    ignore
-      (Llvm.build_call preamble.box_unref_ty preamble.box_unref [| box |] ""
-         t.builder)
-
 let ensure_storage t resolved value =
   let slot = build_alloca t (llvm_type_of_resolved t resolved) "spill" in
   ignore (Llvm.build_store value slot t.builder);
@@ -1178,12 +1134,131 @@ let coerce_store_value t ?loc value source target =
           cast_field 0 "struct.coerce" t.builder
     | _ -> emit_cast t value source target
 
-let rec emit_ownership_on_storage t kind resolved storage =
+let memory_call t name return_ty values =
+  let fn_ty = Llvm.function_type return_ty (Array.map Llvm.type_of values) in
+  let fn = Llvm.declare_function name fn_ty t.llmodule in
+  Llvm.build_call fn_ty fn values
+    (if return_ty = void_type t then "" else "memory")
+    t.builder
+
+let managed_ownership t kind mode value =
+  let name =
+    match (mode, kind) with
+    | Gc, Analysis.Retain -> "__haven_gc_ref"
+    | Gc, Analysis.Release -> "__haven_gc_unref"
+    | Rc, Analysis.Retain -> "__haven_rc_ref"
+    | Rc, Analysis.Release -> "__haven_rc_unref"
+    | WeakRc, Analysis.Retain -> "__haven_weak_ref"
+    | WeakRc, Analysis.Release -> "__haven_weak_unref"
+    | Manual, _ -> fail "manual pointer in managed ownership"
+  in
+  ignore (memory_call t name (void_type t) [| value |])
+
+let release_guard t (mode, value) =
+  if mode = Gc then
+    ignore (memory_call t "__haven_gc_unpin" (void_type t) [| value |]);
+  managed_ownership t Analysis.Release mode value
+
+let emit_guard_exits t minimum_depth =
+  List.iter
+    (fun (depth, guards) ->
+      if depth >= minimum_depth then List.iter (release_guard t) !guards)
+    (current_function t).guard_frames
+
+(* Retain identity before exposing a destination, before any RHS safepoint. *)
+let dereference_pointer t resolved value =
   match resolved with
-  | Analysis.ResolvedBox inner ->
-      let box = Llvm.build_load (ptr_type t) storage "box.handle" t.builder in
-      if kind = Analysis.Retain then emit_box_ref t box
-      else emit_box_unref t inner box
+  | Analysis.ResolvedManaged (((Gc | Rc) as mode), _) ->
+      ignore (memory_call t "__haven_require_pointer" (void_type t) [| value |]);
+      managed_ownership t Analysis.Retain mode value;
+      (match (current_function t).guard_frames with
+      | (_, guards) :: _ -> guards := (mode, value) :: !guards
+      | [] -> fail "managed dereference outside expression guard");
+      if mode = Gc then memory_call t "__haven_gc_pin" (ptr_type t) [| value |]
+      else value
+  | Analysis.ResolvedPointer _ | Analysis.ResolvedCell _ ->
+      ignore (memory_call t "__haven_require_pointer" (void_type t) [| value |]);
+      value
+  | _ -> fail "unsupported dereference target"
+
+(* The same typed traversal describes stack roots, tracing edges and RC drops.
+   Managed pointers stop recursion; pointee graphs are traversed by the runtime. *)
+let rec walk_memory_fields t resolved storage visit =
+  match resolved with
+  | Analysis.ResolvedManaged (mode, _) -> visit mode storage
+  | Analysis.ResolvedArray (inner, count)
+    when Analysis.resolved_contains_ownership t.type_env [] dummy_loc inner ->
+      for i = 0 to count - 1 do
+        let ptr =
+          Llvm.build_in_bounds_gep
+            (llvm_type_of_resolved t resolved)
+            storage
+            [| const_i32 t 0; const_i32 t i |]
+            "memory.element" t.builder
+        in
+        walk_memory_fields t inner ptr visit
+      done
+  | Analysis.ResolvedNamed _ ->
+      Option.iter
+        (List.iteri (fun i (_, ty) ->
+             if Analysis.resolved_contains_ownership t.type_env [] dummy_loc ty
+             then
+               walk_memory_fields t ty
+                 (Llvm.build_struct_gep
+                    (llvm_type_of_resolved t resolved)
+                    storage i "memory.field" t.builder)
+                 visit))
+        (Analysis.lookup_struct_fields t.type_env dummy_loc resolved)
+  | _ -> ()
+
+let memory_visitor t mode inner =
+  let name =
+    "__haven_visit." ^ memory_kind_to_string mode ^ mangle_resolved_ty inner
+    |> sanitize_name
+  in
+  match Llvm.lookup_function name t.llmodule with
+  | Some fn -> fn
+  | None ->
+      let saved = Llvm.insertion_block t.builder in
+      let fn =
+        Llvm.define_function name
+          (Llvm.function_type (void_type t) [| ptr_type t; i32_type t |])
+          t.llmodule
+      in
+      Llvm.set_linkage Llvm.Linkage.Internal fn;
+      Llvm.position_at_end (Llvm.entry_block fn) t.builder;
+      if mode = Rc then
+        emit_recursive_destruct_on_storage t inner (Llvm.param fn 0);
+      walk_memory_fields t inner (Llvm.param fn 0) (fun field_mode ptr ->
+          let value =
+            Llvm.build_load (ptr_type t) ptr "memory.child" t.builder
+          in
+          if mode = Gc then
+            ignore (memory_call t "__haven_gc_mark" (void_type t) [| value |])
+          else managed_ownership t Analysis.Release field_mode value);
+      ignore (Llvm.build_ret_void t.builder);
+      Llvm.position_at_end saved t.builder;
+      fn
+
+let finish_gc_store t resolved storage =
+  walk_memory_fields t resolved storage (fun mode ptr ->
+      if mode = Gc then
+        let value = Llvm.build_load (ptr_type t) ptr "gc.edge" t.builder in
+        ignore
+          (memory_call t "__haven_gc_finish_store" (void_type t)
+             [| ptr; value |]))
+
+let rec emit_ownership_on_storage ?(root = false) t kind resolved storage =
+  match resolved with
+  | Analysis.ResolvedManaged (mode, _) ->
+      let value =
+        Llvm.build_load (ptr_type t) storage "managed.handle" t.builder
+      in
+      if mode = Gc && kind = Analysis.Release && not root then
+        ignore
+          (memory_call t "__haven_gc_unref_slot" (void_type t)
+             [| storage; value |])
+      else managed_ownership t kind mode value
   | Analysis.ResolvedArray (inner, count) ->
       for index = 0 to count - 1 do
         let zero = Llvm.const_int (i32_type t) 0 in
@@ -1193,10 +1268,10 @@ let rec emit_ownership_on_storage t kind resolved storage =
             (llvm_type_of_resolved t resolved)
             storage [| zero; idx |] "array.elem" t.builder
         in
-        emit_ownership_on_storage t kind inner element_ptr
+        emit_ownership_on_storage ~root t kind inner element_ptr
       done
   | Analysis.ResolvedNamed _ as named ->
-      emit_ownership_on_named t kind named storage
+      emit_ownership_on_named ~root t kind named storage
   | Analysis.ResolvedPointer _ | Analysis.ResolvedCell _
   | Analysis.ResolvedString | Analysis.ResolvedInt _ | Analysis.ResolvedFloat
   | Analysis.ResolvedVoid | Analysis.ResolvedFunction _
@@ -1206,7 +1281,7 @@ let rec emit_ownership_on_storage t kind resolved storage =
   | Analysis.ResolvedVecHole | Analysis.ResolvedMatrixHole ->
       ()
 
-and emit_ownership_on_named t kind resolved storage =
+and emit_ownership_on_named ~root t kind resolved storage =
   match resolved with
   | Analysis.ResolvedNamed (name, _args) -> (
       match Analysis.lookup_named_type t.type_env name with
@@ -1221,18 +1296,19 @@ and emit_ownership_on_named t kind resolved storage =
               let field_ptr =
                 Llvm.build_struct_gep struct_ty storage index "field" t.builder
               in
-              emit_ownership_on_storage t kind field_ty field_ptr)
+              emit_ownership_on_storage ~root t kind field_ty field_ptr)
             field_types
       | Some (Analysis.TypeEnum (decl, _)) ->
-          emit_ownership_on_enum t kind resolved decl storage
+          emit_ownership_on_enum ~root t kind resolved decl storage
       | Some (Analysis.TypeAlias alias) -> (
           match Analysis.resolve_core_type t.type_env [] [] dummy_loc alias with
-          | Some alias_ty -> emit_ownership_on_storage t kind alias_ty storage
+          | Some alias_ty ->
+              emit_ownership_on_storage ~root t kind alias_ty storage
           | None -> ())
       | Some (Analysis.TypeForward _) | None -> ())
   | _ -> ()
 
-and emit_ownership_on_enum t kind resolved decl storage =
+and emit_ownership_on_enum ~root t kind resolved decl storage =
   match Analysis.lookup_enum_decl t.type_env decl.loc resolved with
   | Some (_, subst) ->
       let owned_variants =
@@ -1257,7 +1333,7 @@ and emit_ownership_on_enum t kind resolved decl storage =
             | payload_tys ->
                 if
                   List.exists
-                    (Analysis.resolved_contains_box_ownership t.type_env []
+                    (Analysis.resolved_contains_ownership t.type_env []
                        variant.loc)
                     payload_tys
                 then Some (variant, payload_tys)
@@ -1302,9 +1378,10 @@ and emit_ownership_on_enum t kind resolved decl storage =
             List.iter
               (fun (payload_ty, payload_ptr) ->
                 if
-                  Analysis.resolved_contains_box_ownership t.type_env []
-                    variant.loc payload_ty
-                then emit_ownership_on_storage t kind payload_ty payload_ptr)
+                  Analysis.resolved_contains_ownership t.type_env [] variant.loc
+                    payload_ty
+                then
+                  emit_ownership_on_storage ~root t kind payload_ty payload_ptr)
               (enum_payload_fields t ~loc:variant.loc payload_tys buf_ptr);
             ignore (Llvm.build_br end_block t.builder))
           owned_variants;
@@ -1315,12 +1392,76 @@ and emit_ownership_on_enum t kind resolved decl storage =
 
 let emit_ownership_on_value t kind resolved value =
   match resolved with
-  | Analysis.ResolvedBox inner ->
-      if kind = Analysis.Retain then emit_box_ref t value
-      else emit_box_unref t inner value
+  | Analysis.ResolvedManaged (mode, _) -> managed_ownership t kind mode value
   | _ ->
       let storage = ensure_storage t resolved value in
-      emit_ownership_on_storage t kind resolved storage
+      emit_ownership_on_storage ~root:true t kind resolved storage
+
+let collection_copy_visitor t mode element =
+  let name =
+    "__haven_copy." ^ memory_kind_to_string mode ^ mangle_resolved_ty element
+    |> sanitize_name
+  in
+  match Llvm.lookup_function name t.llmodule with
+  | Some fn -> fn
+  | None ->
+      let saved = Llvm.insertion_block t.builder in
+      let fn =
+        Llvm.define_function name
+          (Llvm.function_type (void_type t) [| ptr_type t; i32_type t |])
+          t.llmodule
+      in
+      Llvm.set_linkage Llvm.Linkage.Internal fn;
+      Llvm.position_at_end (Llvm.entry_block fn) t.builder;
+      walk_memory_fields t element (Llvm.param fn 0) (fun kind slot ->
+          let value =
+            Llvm.build_load (ptr_type t) slot "copy.element" t.builder
+          in
+          managed_ownership t Analysis.Retain kind value;
+          if kind = Gc then
+            ignore
+              (memory_call t "__haven_gc_finish_store" (void_type t)
+                 [| slot; value |]));
+      ignore (Llvm.build_ret_void t.builder);
+      Llvm.position_at_end saved t.builder;
+      fn
+
+let collection_kind = function
+  | Manual -> 0
+  | Rc -> 1
+  | Gc -> 2
+  | WeakRc -> fail "weak collection allocation"
+
+let borrow_collection t resolved value =
+  match resolved with
+  | Analysis.ResolvedManaged (((Gc | Rc) as kind), _) ->
+      managed_ownership t Analysis.Retain kind value;
+      (match (current_function t).guard_frames with
+      | (_, guards) :: _ -> guards := (kind, value) :: !guards
+      | [] -> fail "collection access outside expression guard");
+      if kind = Gc then memory_call t "__haven_gc_pin" (ptr_type t) [| value |]
+      else value
+  | _ -> value
+
+let borrow_collection_buffer t resolved payload =
+  match resolved with
+  | Analysis.ResolvedManaged (Gc, _) ->
+      let slot =
+        Llvm.build_struct_gep (sequence_type t) payload 0 "collection.buffer"
+          t.builder
+      in
+      let buffer =
+        Llvm.build_load (ptr_type t) slot "collection.buffer.owner" t.builder
+      in
+      dereference_pointer t
+        (Analysis.ResolvedManaged (Gc, Analysis.ResolvedInt (Unsigned, 8)))
+        buffer
+  | _ ->
+      let slot =
+        Llvm.build_struct_gep (sequence_type t) payload 0 "collection.buffer"
+          t.builder
+      in
+      Llvm.build_load (ptr_type t) slot "collection.buffer.data" t.builder
 
 let emit_after_expr_actions t (expr : Core.expression) value =
   List.iter
@@ -1346,13 +1487,16 @@ let emit_before_expr_actions t (expr : Core.expression) =
       | _ -> ())
     (Analysis.Ownership.actions_before_expr t.pipeline.ownership expr)
 
+let owned_key name loc =
+  Printf.sprintf "%s:%d:%d" name loc.Loc.start_pos.pos_cnum loc.end_pos.pos_cnum
+
 let emit_scope_action t (action : Analysis.ownership_action) =
   match (action.kind, action.subject, action.resolved_type) with
   | kind, Analysis.OwnershipBinding name, Some resolved
   | kind, Analysis.OwnershipParam name, Some resolved -> (
-      match lookup_symbol_in (current_scopes t) name with
-      | Some (Variable_symbol { storage; _ }) ->
-          emit_ownership_on_storage t kind resolved storage
+      match Hashtbl.find_opt t.owned_storage (owned_key name action.loc) with
+      | Some storage ->
+          emit_ownership_on_storage ~root:true t kind resolved storage
       | _ -> fail "missing storage for ownership subject %s" name)
   | _ -> ()
 
@@ -1402,42 +1546,15 @@ let rec emit_lvalue t (expr : Core.expression) =
             id.value)
   | Core.Field field -> emit_field_lvalue t expr field
   | Core.Index index -> emit_index_lvalue t expr index
-  | Core.Unbox inner ->
-      let inner_ty = expr_resolved_type t inner in
-      let box_handle = emit_expr t inner in
-      emit_box_value_ptr t inner_ty box_handle
-  | Core.Load inner -> emit_expr t inner
+  | Core.Load inner ->
+      dereference_pointer t (expr_resolved_type t inner) (emit_expr t inner)
   | _ -> fail ~loc:expr.loc "expression is not an lvalue in LLVM lowering"
 
 and emit_addressable_struct t (expr : Core.expression) =
-  let value = emit_expr t expr in
-  let resolved = expr_resolved_type t expr in
   match expr.value with
-  | Core.Identifier _ | Core.Field _ | Core.Index _ | Core.Unbox _ ->
+  | Core.Identifier _ | Core.Field _ | Core.Index _ | Core.Load _ ->
       emit_lvalue t expr
-  | _ -> ensure_storage t resolved value
-
-and emit_box_layout t pointee =
-  let key = mangle_resolved_ty pointee in
-  match Hashtbl.find_opt t.box_types key with
-  | Some ty -> ty
-  | None ->
-      let ty = Llvm.named_struct_type t.context ("haven.box." ^ key) in
-      Hashtbl.add t.box_types key ty;
-      Llvm.struct_set_body ty
-        [| Llvm.array_type (i32_type t) 4; llvm_type_of_resolved t pointee |]
-        true;
-      ty
-
-and emit_box_value_ptr t inner_ty box_handle =
-  let pointee =
-    match inner_ty with
-    | Analysis.ResolvedBox inner -> inner
-    | Analysis.ResolvedCell inner -> inner
-    | _ -> fail "expected box or cell while lowering box access"
-  in
-  let box_ty = emit_box_layout t pointee in
-  Llvm.build_struct_gep box_ty box_handle 1 "box.value" t.builder
+  | _ -> ensure_storage t (expr_resolved_type t expr) (emit_expr t expr)
 
 and emit_field_lvalue t (expr : Core.expression) (field : Core.field) =
   let target_resolved = expr_resolved_type t field.value.target in
@@ -1446,10 +1563,10 @@ and emit_field_lvalue t (expr : Core.expression) (field : Core.field) =
       let pointer_value = emit_expr t field.value.target in
       let pointee =
         match target_resolved with
-        | Analysis.ResolvedPointer inner | Analysis.ResolvedCell inner ->
-            (pointer_value, inner)
-        | Analysis.ResolvedBox inner ->
-            (emit_box_value_ptr t target_resolved pointer_value, inner)
+        | Analysis.ResolvedManaged ((Gc | Rc), inner)
+        | Analysis.ResolvedPointer inner
+        | Analysis.ResolvedCell inner ->
+            (dereference_pointer t target_resolved pointer_value, inner)
         | _ ->
             fail ~loc:expr.loc "arrow field access requires pointer-like target"
       in
@@ -1499,15 +1616,40 @@ and emit_field_lvalue t (expr : Core.expression) (field : Core.field) =
 
 and emit_index_lvalue t (expr : Core.expression) (index : Core.index) =
   let target_ty = expr_resolved_type t index.value.target in
-  let idx = emit_expr t index.value.index in
   match target_ty with
-  | Analysis.ResolvedPointer inner ->
-      let target = emit_expr t index.value.target in
+  | target_ty
+    when Collection_types.list_element target_ty <> None
+         || Collection_types.text_value target_ty <> None ->
+      let owner = emit_expr t index.value.target in
+      let payload = borrow_collection t target_ty owner in
+      let idx = emit_expr t index.value.index in
+      let idx =
+        emit_cast t idx
+          (expr_resolved_type t index.value.index)
+          (Analysis.ResolvedInt (Unsigned, 64))
+      in
+      if target_ty = Collection_types.cstr then
+        memory_call t "__haven_cstr_at" (ptr_type t) [| payload; idx |]
+      else
+        let slot =
+          memory_call t "__haven_sequence_at" (ptr_type t) [| payload; idx |]
+        in
+        (match Collection_types.owner target_ty with
+        | Some (Gc, _) -> ignore (borrow_collection_buffer t target_ty payload)
+        | _ -> ());
+        slot
+  | Analysis.ResolvedManaged ((Gc | Rc), inner) | Analysis.ResolvedPointer inner
+    ->
+      let target =
+        dereference_pointer t target_ty (emit_expr t index.value.target)
+      in
+      let idx = emit_expr t index.value.index in
       Llvm.build_in_bounds_gep
         (llvm_type_of_resolved t inner)
         target [| idx |] "ptr.index" t.builder
   | Analysis.ResolvedArray (_inner, _) ->
       let target = emit_addressable_struct t index.value.target in
+      let idx = emit_expr t index.value.index in
       Llvm.build_in_bounds_gep
         (llvm_type_of_resolved t target_ty)
         target
@@ -1515,6 +1657,7 @@ and emit_index_lvalue t (expr : Core.expression) (index : Core.index) =
         "array.index" t.builder
   | Analysis.ResolvedVec _ ->
       let target = emit_addressable_struct t index.value.target in
+      let idx = emit_expr t index.value.index in
       Llvm.build_in_bounds_gep
         (llvm_type_of_resolved t target_ty)
         target
@@ -1522,10 +1665,30 @@ and emit_index_lvalue t (expr : Core.expression) (index : Core.index) =
         "vec.index" t.builder
   | Analysis.ResolvedMatrix mat ->
       let target = emit_addressable_struct t index.value.target in
+      let idx = emit_expr t index.value.index in
       matrix_row_base_ptr t target mat idx
   | _ ->
       fail ~loc:expr.loc "indexing unsupported for %s during LLVM lowering"
         (mangle_resolved_ty target_ty)
+
+and matrix_row_type t (expr : Core.expression) =
+  let base =
+    match expr.value with
+    | Core.Index i -> Some (expr_resolved_type t i.value.target)
+    | Core.Field f ->
+        let ty = expr_resolved_type t f.value.target in
+        Some
+          (if f.value.arrow then
+             match ty with
+             | Analysis.ResolvedManaged ((Gc | Rc), inner)
+             | Analysis.ResolvedPointer inner
+             | Analysis.ResolvedCell inner ->
+                 inner
+             | _ -> ty
+           else ty)
+    | _ -> None
+  in
+  match base with Some (Analysis.ResolvedMatrix mat) -> Some mat | _ -> None
 
 and matrix_row_access t (expr : Core.expression) =
   match expr.value with
@@ -1537,9 +1700,9 @@ and matrix_row_access t (expr : Core.expression) =
       let target_ty =
         if field.value.arrow then
           match expr_resolved_type t field.value.target with
+          | Analysis.ResolvedManaged ((Gc | Rc), inner)
           | Analysis.ResolvedPointer inner
-          | Analysis.ResolvedCell inner
-          | Analysis.ResolvedBox inner ->
+          | Analysis.ResolvedCell inner ->
               Some inner
           | _ -> None
         else Some (expr_resolved_type t field.value.target)
@@ -1916,7 +2079,9 @@ and emit_nonfloat_binary t (expr : Core.expression) binary lhs rhs lhs_ty rhs_ty
       Llvm.build_in_bounds_gep
         (llvm_type_of_resolved t
            (match result_ty with
-           | Analysis.ResolvedPointer inner -> inner
+           | Analysis.ResolvedManaged ((Gc | Rc), inner)
+           | Analysis.ResolvedPointer inner ->
+               inner
            | _ -> result_ty))
         (if Analysis.resolved_is_pointerish lhs_ty then lhs else rhs)
         [| (if Analysis.resolved_is_pointerish lhs_ty then rhs else lhs) |]
@@ -1983,6 +2148,196 @@ and emit_enum_constructor_call t (expr : Core.expression) (call : Core.call)
       value = { enum_lit.value with wrapped = call.value.params };
     }
 
+and emit_text_source t resolved value =
+  match Collection_types.owner resolved with
+  | Some (kind, inner) when Collection_types.is_text inner ->
+      memory_call t "__haven_text_lease" (ptr_type t)
+        [|
+          value;
+          const_i32 t (collection_kind kind);
+          const_i32 t (if inner = Collection_types.cstr then 1 else 0);
+        |]
+  | _ -> value
+
+and end_text_source t resolved value =
+  match Collection_types.owner resolved with
+  | Some (kind, inner) when Collection_types.is_text inner ->
+      ignore
+        (memory_call t "__haven_text_end_lease" (void_type t)
+           [| value; const_i32 t (collection_kind kind) |])
+  | _ -> ()
+
+and collection_failure t failure pointer =
+  if failure = Abort then (
+    let fn = Llvm.block_parent (Llvm.insertion_block t.builder) in
+    let bad = Llvm.append_block t.context "collection.abort" fn in
+    let done_block = Llvm.append_block t.context "collection.ready" fn in
+    ignore
+      (Llvm.build_cond_br
+         (Llvm.build_is_not_null pointer "collection.ok" t.builder)
+         done_block bad t.builder);
+    Llvm.position_at_end bad t.builder;
+    ignore (memory_call t "__haven_allocation_abort" (void_type t) [||]);
+    ignore (Llvm.build_unreachable t.builder);
+    Llvm.position_at_end done_block t.builder)
+
+and emit_collection_allocate t mode failure inner initial arguments =
+  let args =
+    match (initial, arguments) with
+    | Some arg, _ -> [ arg ]
+    | _, Some args -> args
+    | _ -> []
+  in
+  let values =
+    List.map (fun arg -> (expr_resolved_type t arg, emit_expr t arg)) args
+  in
+  let kind = const_i32 t (collection_kind mode) in
+  let result =
+    match inner with
+    | Analysis.ResolvedNamed ("list", [ element ]) -> (
+        let layout = llvm_type_of_resolved t element in
+        if
+          mode = Manual
+          && Llvm_target.DataLayout.abi_align layout t.data_layout > 16
+        then fail "over-aligned manual list elements are not supported";
+        let size =
+          Llvm.const_of_int64 (i64_type t)
+            (Llvm_target.DataLayout.abi_size layout t.data_layout)
+            false
+        in
+        let alignment =
+          Llvm.const_int (i64_type t)
+            (Llvm_target.DataLayout.abi_align layout t.data_layout)
+        in
+        let visit = memory_visitor t mode element in
+        let copy = collection_copy_visitor t mode element in
+        match values with
+        | [] ->
+            memory_call t "__haven_sequence_new" (ptr_type t)
+              [| size; alignment; visit; copy; kind |]
+        | [ (source, value) ] ->
+            let payload = borrow_collection t source value in
+            memory_call t "__haven_sequence_clone" (ptr_type t)
+              [| payload; size; alignment; visit; copy; kind |]
+        | _ -> fail "invalid list construction")
+    | text when Collection_types.is_text text ->
+        let source, value =
+          match values with
+          | [] ->
+              ( text,
+                if text = Analysis.ResolvedString then
+                  create_unicode_string_literal t ""
+                else create_string_literal t "" )
+          | [ value ] -> value
+          | _ -> fail "invalid text construction"
+        in
+        let input = emit_text_source t source value in
+        let bytes =
+          const_i32 t (if text = Collection_types.cstr then 1 else 0)
+        in
+        let result =
+          memory_call t "__haven_text_new" (ptr_type t)
+            [| input; bytes; bytes; const_i32 t 0; kind |]
+        in
+        end_text_source t source value;
+        result
+    | _ -> fail "invalid opaque allocation"
+  in
+  List.iter
+    (fun (ty, value) -> emit_ownership_on_value t Analysis.Release ty value)
+    values;
+  collection_failure t failure result;
+  result
+
+and emit_collection_call t (_expr : Core.expression) name (call : Core.call) =
+  let values =
+    List.map
+      (fun arg -> (expr_resolved_type t arg, emit_expr t arg))
+      call.value.params
+  in
+  let first, value = List.hd values in
+  match Collection_types.conversion name with
+  | Some (kind, abort, encoding) ->
+      let input = emit_text_source t first value in
+      let result =
+        memory_call t "__haven_text_new" (ptr_type t)
+          [|
+            input;
+            const_i32 t (if encoding = 1 then 1 else 0);
+            const_i32 t (if encoding = 2 then 1 else 0);
+            const_i32 t encoding;
+            const_i32 t (collection_kind kind);
+          |]
+      in
+      end_text_source t first value;
+      List.iter
+        (fun (ty, v) -> emit_ownership_on_value t Analysis.Release ty v)
+        values;
+      collection_failure t (if abort then Abort else ReturnNil) result;
+      result
+  | None ->
+      let payload = borrow_collection t first value in
+      let intarg i =
+        let ty, v = List.nth values i in
+        emit_cast t v ty (Analysis.ResolvedInt (Unsigned, 64))
+      in
+      let result =
+        match name with
+        | "length" when first = Collection_types.cstr ->
+            memory_call t "__haven_cstr_length" (i64_type t) [| value |]
+        | "length" ->
+            memory_call t "__haven_sequence_length" (i64_type t) [| payload |]
+        | "reserve" ->
+            memory_call t "__haven_sequence_reserve" (i32_type t)
+              [| payload; intarg 1 |]
+        | "append" ->
+            let ty, v = List.nth values 1 in
+            let slot = ensure_storage t ty v in
+            memory_call t "__haven_sequence_append" (i32_type t)
+              [| payload; slot |]
+        | "set" ->
+            let ty, v = List.nth values 2 in
+            let slot = ensure_storage t ty v in
+            let old = build_alloca t (llvm_type_of_resolved t ty) "set.old" in
+            memory_call t "__haven_sequence_set" (i32_type t)
+              [| payload; intarg 1; slot; old |]
+        | "get_or" ->
+            let ty, fallback = List.nth values 2 in
+            let out =
+              build_alloca t (llvm_type_of_resolved t ty) "get.result"
+            in
+            let ok =
+              memory_call t "__haven_sequence_get" (i32_type t)
+                [| payload; intarg 1; out |]
+            in
+            let fn = Llvm.block_parent (Llvm.insertion_block t.builder) in
+            let no = Llvm.append_block t.context "get.fallback" fn in
+            let done_block = Llvm.append_block t.context "get.done" fn in
+            ignore
+              (Llvm.build_cond_br
+                 (Llvm.build_is_not_null ok "get.found" t.builder)
+                 done_block no t.builder);
+            Llvm.position_at_end no t.builder;
+            emit_ownership_on_value t Analysis.Retain ty fallback;
+            ignore (Llvm.build_store fallback out t.builder);
+            ignore (Llvm.build_br done_block t.builder);
+            Llvm.position_at_end done_block t.builder;
+            Llvm.build_load
+              (llvm_type_of_resolved t ty)
+              out "get.value" t.builder
+        | _ -> fail "unsupported collection operation"
+      in
+      let result =
+        if List.mem name [ "append"; "reserve"; "set" ] then
+          Llvm.build_icmp Llvm.Icmp.Ne result (const_i32 t 0)
+            "collection.success" t.builder
+        else result
+      in
+      List.iter
+        (fun (ty, v) -> emit_ownership_on_value t Analysis.Release ty v)
+        values;
+      result
+
 and emit_call t (expr : Core.expression) (call : Core.call) =
   let emit_function_call params ret vararg =
     let target_value = emit_expr t call.value.target in
@@ -2047,6 +2402,10 @@ and emit_call t (expr : Core.expression) (call : Core.call) =
     | None -> None
   in
   match call.value.target.value with
+  | Core.Identifier id
+    when Collection_types.is_builtin id.value
+         && not (Hashtbl.mem t.functions id.value) ->
+      emit_collection_call t expr id.value call
   | Core.Identifier id -> (
       match expr_resolved_type t expr with
       | Analysis.ResolvedNamed (enum_name, _) as enum_ty -> (
@@ -2232,18 +2591,31 @@ and bind_enum_pattern_payload t enum_pat scrutinee_ty storage =
         (enum_payload_fields t ~loc:enum_pat.loc payload_tys buf_ptr)
   | None -> ()
 
-and emit_deferred_exprs t =
+and emit_deferred_exprs ?scope_count t =
   let fn = current_function t in
   if not fn.emitting_defers then (
+    let saved_scopes = fn.scopes in
     fn.emitting_defers <- true;
+    let frames =
+      match scope_count with
+      | None -> fn.defer_scopes
+      | Some n -> List.filteri (fun i _ -> i < n) fn.defer_scopes
+    in
     List.iter
-      (fun expr -> ignore (emit_expr t expr))
-      (List.rev fn.defer_exprs_rev);
+      (List.iter (fun (expr, scopes) ->
+           fn.scopes <- scopes;
+           emit_discard_expr t expr))
+      frames;
+    fn.scopes <- saved_scopes;
     fn.emitting_defers <- false)
 
 and emit_expr t (expr : Core.expression) =
+  let fn = current_function t in
+  let guards = ref [] in
+  fn.guard_frames <- (List.length fn.scopes, guards) :: fn.guard_frames;
   let value =
     match expr.value with
+    | Core.Memory mem -> emit_memory t expr mem
     | Core.Identifier id -> emit_identifier t expr id
     | Core.Literal lit -> emit_literal t expr lit
     | Core.Binary binary -> emit_binary t expr binary
@@ -2289,13 +2661,17 @@ and emit_expr t (expr : Core.expression) =
         in
         Llvm.build_shufflevector initial initial mask "fill" t.builder
     | Core.Match match_expr -> emit_match t expr match_expr
-    | Core.BoxExpr inner -> emit_box_expr t expr inner
-    | Core.BoxType ty -> emit_box_type_expr t expr ty
-    | Core.BoxConstruct box -> emit_box_construct_expr t expr box
-    | Core.Unbox inner -> emit_unbox t expr inner
+    | Core.ConstructAllocation allocation ->
+        let inner =
+          resolved_type_of_core_type t allocation.loc allocation.value.ty
+        in
+        emit_allocate t expr allocation.value.kind allocation.value.failure
+          inner 1 None (Some allocation.value.args)
     | Core.Ref inner -> emit_lvalue t inner
     | Core.Load inner ->
-        let ptr = emit_expr t inner in
+        let ptr =
+          dereference_pointer t (expr_resolved_type t inner) (emit_expr t inner)
+        in
         Llvm.build_load
           (llvm_type_of_resolved t (expr_resolved_type t expr))
           ptr "load" t.builder
@@ -2320,93 +2696,213 @@ and emit_expr t (expr : Core.expression) =
     | Core.Mutate write -> emit_mutate t expr write
   in
   emit_after_expr_actions t expr value;
+  List.iter (release_guard t) !guards;
+  fn.guard_frames <- List.tl fn.guard_frames;
   value
 
-and emit_box_expr t (expr : Core.expression) inner =
-  let inner_resolved = expr_resolved_type t inner in
-  let box_layout = emit_box_layout t inner_resolved in
-  let box_size =
-    Llvm_target.DataLayout.abi_size box_layout t.data_layout |> Int64.to_int
+and emit_memory t (expr : Core.expression) (mem : Core.memory_expr) =
+  let operand () =
+    match mem.value.operand with
+    | Some e -> e
+    | None -> fail ~loc:expr.loc "missing memory operand"
   in
-  match constant_of_expr t inner with
-  | _ ->
-      let payload = emit_expr t inner in
-      let payload_slot = ensure_storage t inner_resolved payload in
-      let payload_ptr =
-        Llvm.build_pointercast payload_slot (ptr_type t) "box.payload.ptr"
-          t.builder
+  match mem.value.op with
+  | Allocate (mode, failure) ->
+      let allocated =
+        match mem.value.ty with
+        | Some ty -> resolved_type_of_core_type t ty.loc ty
+        | None -> expr_resolved_type t (operand ())
       in
-      let value_size =
-        Llvm_target.DataLayout.abi_size
-          (llvm_type_of_resolved t inner_resolved)
-          t.data_layout
-        |> Int64.to_int
+      let inner, count =
+        match (mem.value.ty, allocated) with
+        | Some _, Analysis.ResolvedArray (ty, count) -> (ty, count)
+        | _, ty -> (ty, 1)
       in
-      let preamble = require_preamble t ~loc:expr.loc "box allocation" in
-      Llvm.build_call preamble.new_box_ty preamble.new_box
-        [|
-          payload_ptr;
-          Llvm.const_int (i32_type t) box_size;
-          Llvm.const_int (i32_type t) value_size;
-        |]
-        "box.new" t.builder
+      emit_allocate t expr mode failure inner count mem.value.operand None
+  | Move ->
+      let inner = operand () in
+      let ptr = emit_lvalue t inner in
+      let ty = llvm_type_of_resolved t (expr_resolved_type t inner) in
+      let value = Llvm.build_load ty ptr "move.handle" t.builder in
+      (match expr_resolved_type t inner with
+      | Analysis.ResolvedManaged (Gc, _) ->
+          ignore
+            (memory_call t "__haven_gc_move_out" (void_type t) [| ptr; value |])
+      | _ -> ());
+      ignore (Llvm.build_store (Llvm.const_null ty) ptr t.builder);
+      value
+  | Lease _ -> (
+      let value = emit_expr t (operand ()) in
+      match expr_resolved_type t (operand ()) with
+      | resolved
+        when Option.fold ~none:false
+               ~some:(fun (_, inner) -> Collection_types.is_text inner)
+               (Collection_types.owner resolved) ->
+          let kind, inner = Option.get (Collection_types.owner resolved) in
+          memory_call t "__haven_text_lease" (ptr_type t)
+            [|
+              value;
+              const_i32 t (collection_kind kind);
+              const_i32 t (if inner = Collection_types.cstr then 1 else 0);
+            |]
+      | Analysis.ResolvedManaged (Gc, _) ->
+          memory_call t "__haven_gc_pin" (ptr_type t) [| value |]
+      | Analysis.ResolvedManaged (Rc, _) -> value
+      | _ -> fail "invalid lease target")
+  | EndLease ->
+      let value = emit_expr t (operand ()) in
+      (match expr_resolved_type t (operand ()) with
+      | resolved
+        when Option.fold ~none:false
+               ~some:(fun (_, inner) -> Collection_types.is_text inner)
+               (Collection_types.owner resolved) ->
+          let kind, _ = Option.get (Collection_types.owner resolved) in
+          ignore
+            (memory_call t "__haven_text_end_lease" (void_type t)
+               [| value; const_i32 t (collection_kind kind) |])
+      | Analysis.ResolvedManaged (Gc, _) ->
+          ignore (memory_call t "__haven_gc_unpin" (void_type t) [| value |])
+      | Analysis.ResolvedManaged (Rc, _) -> ()
+      | _ -> fail "invalid lease cleanup");
+      unit_value t
+  | Free ->
+      let value = emit_expr t (operand ()) in
+      let name =
+        if
+          Option.bind
+            (Some (expr_resolved_type t (operand ())))
+            Collection_types.owner
+          <> None
+        then "__haven_sequence_free"
+        else "free"
+      in
+      ignore (memory_call t name (void_type t) [| value |]);
+      unit_value t
+  | Downgrade ->
+      memory_call t "__haven_downgrade" (ptr_type t)
+        [| emit_expr t (operand ()) |]
+  | Upgrade ->
+      memory_call t "__haven_upgrade" (ptr_type t)
+        [| emit_expr t (operand ()) |]
+  | Collect ->
+      ignore (memory_call t "__haven_gc_collect" (void_type t) [||]);
+      unit_value t
 
-and emit_box_type_expr t (expr : Core.expression) ty =
-  let inner_resolved = resolved_type_of_core_type t ty.loc ty in
-  let box_layout = emit_box_layout t inner_resolved in
-  let box_size =
-    Llvm_target.DataLayout.abi_size box_layout t.data_layout |> Int64.to_int
-  in
-  let preamble = require_preamble t ~loc:expr.loc "box allocation" in
-  let box_handle =
-    Llvm.build_call preamble.new_empty_box_ty preamble.new_empty_box
-      [| Llvm.const_int (i32_type t) box_size |]
-      "box.new.empty" t.builder
-  in
-  let value_ptr =
-    emit_box_value_ptr t (Analysis.ResolvedBox inner_resolved) box_handle
-  in
-  emit_default_initialize_storage t inner_resolved value_ptr;
-  box_handle
-
-and emit_box_construct_expr t (expr : Core.expression)
-    (box : Core.box_construct) =
-  let inner_resolved =
-    resolved_type_of_core_type t box.value.ty.loc box.value.ty
-  in
-  let box_layout = emit_box_layout t inner_resolved in
-  let box_size =
-    Llvm_target.DataLayout.abi_size box_layout t.data_layout |> Int64.to_int
-  in
-  let preamble = require_preamble t ~loc:expr.loc "box allocation" in
-  let box_handle =
-    Llvm.build_call preamble.new_empty_box_ty preamble.new_empty_box
-      [| Llvm.const_int (i32_type t) box_size |]
-      "box.new.empty" t.builder
-  in
-  let value_ptr =
-    emit_box_value_ptr t (Analysis.ResolvedBox inner_resolved) box_handle
-  in
-  emit_default_initialize_storage ~run_constructor:false t inner_resolved
-    value_ptr;
-  let arg_values = List.map (emit_expr t) box.value.args in
-  emit_constructor_call t inner_resolved value_ptr arg_values;
-  box_handle
-
-and emit_unbox t (expr : Core.expression) inner =
-  let inner_value = emit_expr t inner in
-  let inner_ty = expr_resolved_type t inner in
-  let value_ptr = emit_box_value_ptr t inner_ty inner_value in
-  Llvm.build_load
-    (llvm_type_of_resolved t (expr_resolved_type t expr))
-    value_ptr "unbox" t.builder
+and emit_allocate t (expr : Core.expression) mode failure_policy inner count
+    initial_value_ast arguments =
+  if Collection_types.is_opaque inner then
+    emit_collection_allocate t mode failure_policy inner initial_value_ast
+      arguments
+  else
+    let llvm_ty = llvm_type_of_resolved t ~loc:expr.loc inner in
+    let size = Llvm_target.DataLayout.abi_size llvm_ty t.data_layout in
+    let align = Llvm_target.DataLayout.abi_align llvm_ty t.data_layout in
+    if
+      size <= 0L || count <= 0
+      || size > Int64.div Int64.max_int (Int64.of_int count)
+    then
+      fail ~loc:expr.loc
+        "typed allocation size overflows the supported address range";
+    let value = Option.map (emit_expr t) initial_value_ast in
+    let param_types =
+      match inner with
+      | Analysis.ResolvedNamed (name, _) -> (
+          match Analysis.lookup_type_lifecycle t.type_env name with
+          | Some { construct = Some ctor; _ } ->
+              List.map
+                (fun (p : Core.param) ->
+                  resolved_type_of_core_type t p.loc p.value.ty)
+                (Analysis.lifecycle_user_params ctor)
+          | _ -> [])
+      | _ -> []
+    in
+    let args =
+      Option.map
+        (List.mapi (fun i e ->
+             let value = emit_expr t e in
+             let expected = List.nth param_types i in
+             (expected, emit_cast t value (expr_resolved_type t e) expected)))
+        arguments
+    in
+    let size_value n = Llvm.const_of_int64 (i64_type t) n false in
+    let pointer =
+      if mode = Manual then (
+        if align > 16 then
+          fail ~loc:expr.loc
+            "over-aligned manual allocation is not yet supported";
+        memory_call t "__haven_manual_alloc" (ptr_type t)
+          [| size_value (Int64.of_int count); size_value size |])
+      else (
+        ignore (require_preamble t ~loc:expr.loc "managed allocation");
+        let callback = memory_visitor t mode inner in
+        memory_call t "__haven_managed_alloc" (ptr_type t)
+          [|
+            size_value size;
+            size_value (Int64.of_int align);
+            size_value (Int64.of_int count);
+            callback;
+            const_i32 t (if mode = Gc then 1 else 0);
+          |])
+    in
+    (* Payload initialization and constructors never dereference allocation failure.
+     Ownership already acquired for initializers/arguments is released on failure. *)
+    if mode = Rc || value <> None || args <> None || failure_policy = Abort then (
+      let fn = Llvm.block_parent (Llvm.insertion_block t.builder) in
+      let success = Llvm.append_block t.context "allocation.init" fn in
+      let failure = Llvm.append_block t.context "allocation.nil" fn in
+      let done_block = Llvm.append_block t.context "allocation.done" fn in
+      ignore
+        (Llvm.build_cond_br
+           (Llvm.build_is_not_null pointer "allocation.ok" t.builder)
+           success failure t.builder);
+      Llvm.position_at_end failure t.builder;
+      Option.iter (emit_ownership_on_value t Analysis.Release inner) value;
+      Option.iter
+        (List.iter (fun (ty, v) ->
+             emit_ownership_on_value t Analysis.Release ty v))
+        args;
+      (match failure_policy with
+      | ReturnNil -> ignore (Llvm.build_br done_block t.builder)
+      | Abort ->
+          ignore (memory_call t "__haven_allocation_abort" (void_type t) [||]);
+          ignore (Llvm.build_unreachable t.builder));
+      Llvm.position_at_end success t.builder;
+      let payload =
+        if mode = Gc then
+          memory_call t "__haven_gc_pin" (ptr_type t) [| pointer |]
+        else pointer
+      in
+      (match value with
+      | Some value ->
+          ignore (Llvm.build_store value payload t.builder);
+          finish_gc_store t inner payload
+      | None ->
+          if mode = Rc then
+            for index = 0 to count - 1 do
+              let slot =
+                Llvm.build_in_bounds_gep llvm_ty payload
+                  [| const_i32 t index |]
+                  "allocation.element" t.builder
+              in
+              emit_default_initialize_storage
+                ~run_constructor:(mode = Rc && arguments = None)
+                t inner slot;
+              Option.iter
+                (fun args ->
+                  emit_constructor_call t inner slot (List.map snd args))
+                args
+            done);
+      if mode = Gc then
+        ignore (memory_call t "__haven_gc_unpin" (void_type t) [| pointer |]);
+      ignore (Llvm.build_br done_block t.builder);
+      Llvm.position_at_end done_block t.builder);
+    pointer
 
 and emit_assign t (expr : Core.expression) (write : Core.write) =
   let target_ptr = emit_lvalue t write.value.target in
   Hashtbl.replace t.ownership_target_storage
     (expr_id write.value.target)
     target_ptr;
-  emit_before_expr_actions t expr;
   let target_resolved = expr_resolved_type t write.value.target in
   let value = emit_expr t write.value.value in
   let cast_value =
@@ -2414,9 +2910,11 @@ and emit_assign t (expr : Core.expression) (write : Core.write) =
       (expr_resolved_type t write.value.value)
       target_resolved
   in
-  (match matrix_row_access t write.value.target with
-  | Some (mat, row_ptr) -> store_matrix_row t row_ptr mat cast_value
+  emit_before_expr_actions t expr;
+  (match matrix_row_type t write.value.target with
+  | Some mat -> store_matrix_row t target_ptr mat cast_value
   | None -> ignore (Llvm.build_store cast_value target_ptr t.builder));
+  finish_gc_store t target_resolved target_ptr;
   cast_value
 
 and emit_mutate t (expr : Core.expression) (write : Core.write) =
@@ -2424,10 +2922,10 @@ and emit_mutate t (expr : Core.expression) (write : Core.write) =
   let target_resolved = expr_resolved_type t write.value.target in
   let pointee, target_ptr =
     match target_resolved with
-    | Analysis.ResolvedPointer inner | Analysis.ResolvedCell inner ->
-        (inner, target_value)
-    | Analysis.ResolvedBox inner ->
-        (inner, emit_box_value_ptr t target_resolved target_value)
+    | Analysis.ResolvedManaged ((Gc | Rc), inner)
+    | Analysis.ResolvedPointer inner
+    | Analysis.ResolvedCell inner ->
+        (inner, dereference_pointer t target_resolved target_value)
     | _ ->
         fail ~loc:expr.loc
           "mutate requires pointer-like target during LLVM lowering"
@@ -2435,12 +2933,13 @@ and emit_mutate t (expr : Core.expression) (write : Core.write) =
   Hashtbl.replace t.ownership_target_storage
     (expr_id write.value.target)
     target_ptr;
-  emit_before_expr_actions t expr;
   let value = emit_expr t write.value.value in
   let cast_value =
     emit_cast t value (expr_resolved_type t write.value.value) pointee
   in
+  emit_before_expr_actions t expr;
   ignore (Llvm.build_store cast_value target_ptr t.builder);
+  finish_gc_store t pointee target_ptr;
   cast_value
 
 and emit_unary t (expr : Core.expression) (unary : Core.unary) =
@@ -2494,6 +2993,7 @@ and emit_block_expr t (expr : Core.expression) block =
                  slot t.builder)
         | None -> ())
       block.value.result;
+    emit_deferred_exprs ~scope_count:1 t;
     emit_block_exit_actions t block;
     ignore (Llvm.build_br end_block t.builder));
   pop_scope t;
@@ -2505,11 +3005,22 @@ and emit_block_expr t (expr : Core.expression) block =
         slot "block.result" t.builder
   | None -> unit_value t
 
+and emit_discard_expr t (expr : Core.expression) =
+  let value = emit_expr t expr in
+  match expr.value with
+  | Core.Memory
+      { value = { op = Allocate _ | Move | Downgrade | Upgrade; _ }; _ }
+  | Core.Call _ | Core.ConstructAllocation _ ->
+      let ty = expr_resolved_type t expr in
+      if Analysis.resolved_contains_ownership t.type_env [] expr.loc ty then
+        emit_ownership_on_value t Analysis.Release ty value
+  | _ -> ()
+
 and emit_statements t statements = List.iter (emit_statement t) statements
 
 and emit_statement t (stmt : Core.statement) =
   match stmt.value with
-  | Core.Expression expr -> ignore (emit_expr t expr)
+  | Core.Expression expr -> emit_discard_expr t expr
   | Core.CompileAssert _ ->
       fail ~loc:stmt.loc "compile-time assert reached LLVM lowering"
   | Core.Let binding ->
@@ -2519,6 +3030,9 @@ and emit_statement t (stmt : Core.statement) =
           (llvm_type_of_resolved t resolved)
           binding.value.name.value
       in
+      Hashtbl.replace t.owned_storage
+        (owned_key binding.value.name.value binding.loc)
+        slot;
       let value = emit_expr t binding.value.init_expr in
       ignore
         (Llvm.build_store
@@ -2549,36 +3063,47 @@ and emit_statement t (stmt : Core.statement) =
           | None -> ())
         expr;
       emit_deferred_exprs t;
+      emit_guard_exits t 0;
       emit_before_stmt_actions t stmt;
       ignore (Llvm.build_br fn.return_block t.builder);
       let dead_block = Llvm.append_block t.context "after.return" fn.fn_value in
       Llvm.position_at_end dead_block t.builder
-  | Core.Defer expr ->
+  | Core.Defer expr -> (
       let fn = current_function t in
-      fn.defer_exprs_rev <- expr :: fn.defer_exprs_rev
+      match fn.defer_scopes with
+      | frame :: rest -> fn.defer_scopes <- ((expr, fn.scopes) :: frame) :: rest
+      | [] -> fail "missing defer scope")
   | Core.Loop loop -> emit_loop t stmt loop
   | Core.Break ->
-      emit_before_stmt_actions t stmt;
-      let _, break_block =
+      let _, break_block, depth =
         match (current_function t).loop_stack with
         | loop :: _ -> loop
         | [] ->
             fail ~loc:stmt.loc "break used outside a loop during LLVM lowering"
       in
+      emit_deferred_exprs
+        ~scope_count:(List.length (current_scopes t) - depth)
+        t;
+      emit_guard_exits t (depth + 1);
+      emit_before_stmt_actions t stmt;
       ignore (Llvm.build_br break_block t.builder);
       let dead_block =
         Llvm.append_block t.context "after.break" (current_function t).fn_value
       in
       Llvm.position_at_end dead_block t.builder
   | Core.Continue ->
-      emit_before_stmt_actions t stmt;
-      let continue_block, _ =
+      let continue_block, _, depth =
         match (current_function t).loop_stack with
         | loop :: _ -> loop
         | [] ->
             fail ~loc:stmt.loc
               "continue used outside a loop during LLVM lowering"
       in
+      emit_deferred_exprs
+        ~scope_count:(List.length (current_scopes t) - depth)
+        t;
+      emit_guard_exits t (depth + 1);
+      emit_before_stmt_actions t stmt;
       ignore (Llvm.build_br continue_block t.builder);
       let dead_block =
         Llvm.append_block t.context "after.continue"
@@ -2595,7 +3120,8 @@ and emit_loop t stmt (loop : Core.loop_stmt) =
   let step_block = Llvm.append_block t.context "loop.step" fn.fn_value in
   let end_block = Llvm.append_block t.context "loop.end" fn.fn_value in
   ignore (Llvm.build_br cond_block t.builder);
-  fn.loop_stack <- (step_block, end_block) :: fn.loop_stack;
+  fn.loop_stack <-
+    (step_block, end_block, List.length fn.scopes) :: fn.loop_stack;
   Llvm.position_at_end cond_block t.builder;
   let cond_value = emit_expr t loop.value.cond in
   ignore
@@ -2612,6 +3138,7 @@ and emit_loop t stmt (loop : Core.loop_stmt) =
     ignore (Llvm.build_br cond_block t.builder);
   Llvm.position_at_end end_block t.builder;
   fn.loop_stack <- List.tl fn.loop_stack;
+  emit_deferred_exprs ~scope_count:1 t;
   emit_loop_exit_actions t stmt;
   pop_scope t
 
@@ -2619,7 +3146,8 @@ and emit_block_statements t (block : Core.block) =
   push_scope t;
   emit_statements t block.value.statements;
   if not (current_block_terminated t) then (
-    Option.iter (fun expr -> ignore (emit_expr t expr)) block.value.result;
+    Option.iter (emit_discard_expr t) block.value.result;
+    emit_deferred_exprs ~scope_count:1 t;
     emit_block_exit_actions t block);
   pop_scope t
 
@@ -2823,9 +3351,10 @@ let emit_global_ctor t =
           return_slot = None;
           return_resolved_type = Analysis.ResolvedVoid;
           scopes = [ String_map.empty ];
-          defer_exprs_rev = [];
+          defer_scopes = [ [] ];
           loop_stack = [];
           emitting_defers = false;
+          guard_frames = [];
         }
       in
       t.current_function <- Some fn_state;
@@ -2905,9 +3434,10 @@ let lower_function_body t (fn_decl : Core.function_decl) =
           return_slot;
           return_resolved_type;
           scopes = [ String_map.empty ];
-          defer_exprs_rev = [];
+          defer_scopes = [ [] ];
           loop_stack = [];
           emitting_defers = false;
+          guard_frames = [];
         }
       in
       t.current_function <- Some fn_state;
@@ -2922,6 +3452,9 @@ let lower_function_body t (fn_decl : Core.function_decl) =
               (llvm_type_of_resolved t resolved)
               param.value.name.value
           in
+          Hashtbl.replace t.owned_storage
+            (owned_key param.value.name.value param.loc)
+            slot;
           let param_value = Llvm.param symbol_fn index in
           ignore (Llvm.build_store param_value slot t.builder);
           add_symbol t param.value.name.value

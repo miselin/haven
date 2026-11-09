@@ -1,0 +1,6 @@
+pub impure fn sut() -> i32 {
+    let mut boxed = rc new (as<i32>(5));
+    let inner = load boxed;
+    boxed = nil;
+    inner
+}

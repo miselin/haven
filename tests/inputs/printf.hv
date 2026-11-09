@@ -1,4 +1,4 @@
-pub fn printf(str fmt, *) -> i32;
+pub fn printf(cstr fmt, *) -> i32;
 
 pub fn sut() -> i32 {
     printf("aaaa")

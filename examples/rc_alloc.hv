@@ -1,0 +1,9 @@
+cimport "stdio.h";
+
+pub impure fn main() -> i32 {
+    let mut owner = rc new (as<i32>(5));
+    let inner = load owner;
+    owner = nil; // frees the memory
+    printf("inner: %d\n", inner);
+    inner
+}

@@ -270,19 +270,20 @@ impure fn emit(Framebuffer* fb, Stats stats, i32 frame) -> void {
     printf("P6\n# frame %d clipped %d rejected %d quads %d writes %d invalid %d\n%d %d\n255\n", frame, stats.clipped, stats.rejected, stats.quads, stats.writes, stats.invalid, WIDTH, HEIGHT);
     iter each i of 0:518399 { putchar(as<i32>(fb->pixels[i])); };
 }
-pub impure fn main(i32 argc, str* argv) -> i32 {
-    let mode = if argc > 1 { atoi(argv[1]) } else { 0 };
+pub impure fn main(i32 argc, cstr[1]* argv) -> i32 {
+    let mode = if argc > 1 { atoi(argv[1][0]) } else { 0 };
     if mode == 1 { ret checks(); };
-    let fb = as<Framebuffer*>(malloc(size<Framebuffer>));
+    let fb = gc new Framebuffer;
     if fb == nil { ret 1; };
-    defer { free(as<void*>(fb)); };
     let count = if mode == 2 { 10 } else { FRAMES };
     iter each frame of 0:(count - 1) {
-        let mut Stats stats = zero;
-        if mode == 2 { fixture_render(fb, ref stats, as<i32>(frame)); }
-        else { render(fb, ref stats, as<float>(frame) * 6.283185307 / as<float>(FRAMES)); };
-        if stats.invalid != 0 || validate_depth(fb) != 0 { ret 5; };
-        emit(fb, stats, as<i32>(frame));
+        unsafe with fb as raw {
+            let mut Stats stats = zero;
+            if mode == 2 { fixture_render(raw, ref stats, as<i32>(frame)); }
+            else { render(raw, ref stats, as<float>(frame) * 6.283185307 / as<float>(FRAMES)); };
+            if stats.invalid != 0 || validate_depth(raw) != 0 { ret 5; };
+            emit(raw, stats, as<i32>(frame));
+        };
     };
     0
 }

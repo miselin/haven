@@ -1,4 +1,4 @@
-pub impure fn printf(str fmt, *) -> i32;
+pub impure fn printf(cstr fmt, *) -> i32;
 pub impure fn sut_runtime_input(i32 value) -> i32;
 pub fn expf(float x) -> float intrinsic "llvm.exp" float;
 pub fn sqrtf(float x) -> float intrinsic "llvm.sqrt" float;

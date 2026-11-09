@@ -1,4 +1,4 @@
-pub fn printf(str fmt, *) -> i32;
+pub fn printf(cstr fmt, *) -> i32;
 
 pub impure fn madd(mat3x3 *out, mat3x3 *a, mat3x3 *b) -> void {
     let a_ = load a;

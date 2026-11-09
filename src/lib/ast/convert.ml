@@ -94,8 +94,9 @@ let string_of_loc (loc : Loc.t) =
 let rec surface_type_has_specialization_hole (ty : Surface.haven_type) =
   match ty.value with
   | Surface.VecHoleType | Surface.MatrixHoleType -> true
-  | Surface.CellType inner | Surface.PointerType inner | Surface.BoxType inner
-    ->
+  | Surface.ManagedType (_, inner)
+  | Surface.CellType inner
+  | Surface.PointerType inner ->
       surface_type_has_specialization_hole inner
   | Surface.ArrayType arr ->
       surface_type_has_specialization_hole arr.value.element
@@ -490,9 +491,26 @@ and cst_expr_to_surface (expr : Cst.expression) : Surface.expression =
         | Cst.Fill inner -> Surface.Fill (cst_expr_to_surface inner)
         | Cst.If ifx -> Surface.If (cst_if_expr_to_surface ifx)
         | Cst.Match m -> Surface.Match (cst_match_expr_to_surface m)
-        | Cst.BoxExpr inner -> Surface.BoxExpr (cst_expr_to_surface inner)
-        | Cst.BoxType ty -> Surface.BoxType (cst_type_to_surface ty)
-        | Cst.Unbox inner -> Surface.Unbox (cst_expr_to_surface inner)
+        | Cst.Memory mem ->
+            Surface.Memory
+              (mk_surface mem.loc
+                 {
+                   Surface.op = mem.value.op;
+                   operand = Option.map cst_expr_to_surface mem.value.operand;
+                   ty = Option.map cst_type_to_surface mem.value.ty;
+                 })
+        | Cst.With w ->
+            Surface.With
+              (mk_surface w.loc
+                 {
+                   Surface.unsafe = w.value.unsafe;
+                   leases =
+                     List.map
+                       (fun (e, id) ->
+                         (cst_expr_to_surface e, cst_identifier_to_surface id))
+                       w.value.leases;
+                   body = cst_block_to_surface w.value.body;
+                 })
         | Cst.Ref inner -> Surface.Ref (cst_expr_to_surface inner)
         | Cst.Load inner -> Surface.Load (cst_expr_to_surface inner)
         | Cst.Call call -> Surface.Call (cst_call_to_surface call)
@@ -601,8 +619,9 @@ and cst_type_to_surface (ty : Cst.haven_type) : Surface.haven_type =
                return_type = cst_type_to_surface fn.value.return_type;
                vararg = fn.value.vararg;
              })
+    | Cst.ManagedType (kind, inner) ->
+        Surface.ManagedType (kind, cst_type_to_surface inner)
     | Cst.PointerType inner -> Surface.PointerType (cst_type_to_surface inner)
-    | Cst.BoxType inner -> Surface.BoxType (cst_type_to_surface inner)
     | Cst.ArrayType arr ->
         Surface.ArrayType
           (mk_surface arr.loc
@@ -775,8 +794,9 @@ let rec surface_type_to_core (ty : Surface.haven_type) : Core.haven_type =
                return_type = surface_type_to_core fn.value.return_type;
                vararg = fn.value.vararg;
              })
+    | Surface.ManagedType (kind, inner) ->
+        Core.ManagedType (kind, surface_type_to_core inner)
     | Surface.PointerType inner -> Core.PointerType (surface_type_to_core inner)
-    | Surface.BoxType inner -> Core.BoxType (surface_type_to_core inner)
     | Surface.ArrayType arr ->
         Core.ArrayType
           (mk_core arr.loc
@@ -1771,40 +1791,95 @@ and surface_expr_to_core st (expr : Surface.expression) : Core.expression =
                Core.expr = surface_expr_to_core st m.value.expr;
                arms = List.map (surface_match_arm_to_core st) m.value.arms;
              })
-    | Surface.BoxExpr ({ value = Surface.Identifier id; _ } as inner)
-      when String_set.mem id.value st.known_types ->
-        Core.BoxType
-          (mk_core_type inner.loc
-             (Core.CustomType { name = surface_identifier_to_core id }))
-    | Surface.BoxExpr { value = Surface.Call call; loc }
-      when match call.value.target.value with
-           | Surface.Identifier id -> String_set.mem id.value st.known_types
-           | _ -> false ->
-        let ty =
-          match call.value.target.value with
-          | Surface.Identifier id ->
-              mk_core_type call.value.target.loc
-                (Core.CustomType { name = surface_identifier_to_core id })
-          | _ -> assert false
-        in
-        Core.BoxConstruct
-          (mk_core loc
+    | Surface.Memory mem ->
+        Core.Memory
+          (mk_core mem.loc
              {
-               Core.ty;
-               args = List.map (surface_expr_to_core st) call.value.params;
+               Core.op = mem.value.op;
+               operand = Option.map (surface_expr_to_core st) mem.value.operand;
+               ty = Option.map surface_type_to_core mem.value.ty;
              })
-    | Surface.BoxExpr inner -> Core.BoxExpr (surface_expr_to_core st inner)
-    | Surface.BoxType ty -> Core.BoxType (surface_type_to_core ty)
-    | Surface.Unbox inner -> Core.Unbox (surface_expr_to_core st inner)
+    | Surface.With w ->
+        let node loc value =
+          {
+            Core.value;
+            loc;
+            analysis_scope = Some (fresh_name st "lease.node");
+          }
+        in
+        let leases =
+          List.concat_map
+            (fun ((source : Surface.expression), (name : Surface.identifier)) ->
+              let owner =
+                node name.loc
+                  (Printf.sprintf "$lease.%d" name.loc.start_pos.pos_cnum)
+              in
+              let binding id init_expr =
+                node init_expr.Core.loc
+                  (Core.Let
+                     (node init_expr.loc
+                        { Core.mut = false; ty = None; name = id; init_expr }))
+              in
+              let owned = binding owner (surface_expr_to_core st source) in
+              let raw =
+                node name.loc
+                  (Core.Memory
+                     (node name.loc
+                        {
+                          Core.op = Lease w.value.unsafe;
+                          operand = Some (node name.loc (Core.Identifier owner));
+                          ty = None;
+                        }))
+              in
+              let unpin =
+                node name.loc
+                  (Core.Memory
+                     (node name.loc
+                        {
+                          Core.op = EndLease;
+                          operand = Some (node name.loc (Core.Identifier owner));
+                          ty = None;
+                        }))
+              in
+              [
+                owned;
+                binding (surface_identifier_to_core name) raw;
+                node name.loc (Core.Defer unpin);
+              ])
+            w.value.leases
+        in
+        let body = surface_block_to_core st ~context:`Statement w.value.body in
+        Core.Block
+          {
+            body with
+            value =
+              { body.value with statements = leases @ body.value.statements };
+          }
     | Surface.Ref inner -> Core.Ref (surface_expr_to_core st inner)
     | Surface.Load inner -> Core.Load (surface_expr_to_core st inner)
-    | Surface.Call call ->
-        Core.Call
-          (mk_core call.loc
-             {
-               Core.target = surface_expr_to_core st call.value.target;
-               params = List.map (surface_expr_to_core st) call.value.params;
-             })
+    | Surface.Call call -> (
+        match call.value.target.value with
+        | Surface.Memory
+            {
+              value =
+                { op = Allocate (kind, failure); ty = Some ty; operand = None };
+              _;
+            } ->
+            Core.ConstructAllocation
+              (mk_core call.loc
+                 {
+                   Core.kind;
+                   failure;
+                   ty = surface_type_to_core ty;
+                   args = List.map (surface_expr_to_core st) call.value.params;
+                 })
+        | _ ->
+            Core.Call
+              (mk_core call.loc
+                 {
+                   Core.target = surface_expr_to_core st call.value.target;
+                   params = List.map (surface_expr_to_core st) call.value.params;
+                 }))
     | Surface.Index index ->
         Core.Index
           (mk_core index.loc

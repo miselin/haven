@@ -6,6 +6,7 @@ module Llvm_ir = Haven.Ast.Llvm_ir
 module Pretty = Haven.Ast.Pretty
 
 type output_mode =
+  | Emit_memory_runtime
   | Emit_ir
   | Emit_core
   | Emit_bitcode
@@ -89,7 +90,7 @@ let default_output_file (config : config) =
   | Some path -> Some path
   | None -> (
       match config.output_mode with
-      | Emit_ir | Emit_core -> None
+      | Emit_memory_runtime | Emit_ir | Emit_core -> None
       | Emit_bitcode ->
           Some
             (replace_extension
@@ -206,6 +207,9 @@ let parse_args argv =
           Arg.Set debug_ir,
           " display the generated LLVM IR before emission" );
         ("--debug-llvm", Arg.Set debug_llvm, " enable LLVM pass debug logging");
+        ( "--emit-memory-runtime",
+          Arg.Unit (set_output Emit_memory_runtime),
+          " emit C11 runtime source for object-file consumers" );
         ("--emit-ir", Arg.Unit (set_output Emit_ir), " emit textual IR");
         ( "--emit-core",
           Arg.Unit (set_output Emit_core),
@@ -269,6 +273,7 @@ let parse_args argv =
       exit 0
 
 let string_of_output_mode = function
+  | Emit_memory_runtime -> "memory runtime C"
   | Emit_ir -> "ir"
   | Emit_core -> "core"
   | Emit_bitcode -> "bitcode"
@@ -302,12 +307,12 @@ let default_linker_options () =
   if Haven.Ast.Platform_defaults_common.is_linux_host () then [ "-no-pie" ]
   else []
 
-let run_linker config ~object_file ~output_file =
+let run_linker config ~object_file ~output_file ~extra_sources =
   let linker = match config.linker with Some path -> path | None -> "gcc" in
   let args =
     Array.of_list
-      ([ linker; "-o"; output_file; object_file ]
-      @ default_linker_options ()
+      ([ linker; "-std=c11"; "-o"; output_file; object_file ]
+      @ extra_sources @ default_linker_options ()
       @ (if config.asan then [ "-fsanitize=address" ] else [])
       @ config.linker_options)
   in
@@ -342,6 +347,9 @@ let codegen_options (config : config) =
 let main () =
   let config = parse_args Sys.argv in
   summarize_config config;
+  if config.output_mode = Emit_memory_runtime then (
+    emit_text config.output_file Haven.Ast.Memory_runtime.source;
+    exit 0);
   let parsed =
     try
       trace config "phase: parse@.";
@@ -376,6 +384,7 @@ let main () =
     emit_debug_ast "== Pre-codegen AST ==" pipeline.cleaned;
   try
     match config.output_mode with
+    | Emit_memory_runtime -> assert false
     | Emit_core ->
         emit_text config.output_file (render_core_program pipeline.cleaned)
     | Emit_ir | Emit_bitcode | Emit_object | Emit_asm | Emit_binary -> (
@@ -407,9 +416,47 @@ let main () =
             | Some output_file ->
                 with_temp_object_file (fun object_file ->
                     Llvm_ir.emit_object_file compiled object_file;
-                    run_linker config ~object_file ~output_file)
+                    let uses_memory = ref false in
+                    Llvm.iter_functions
+                      (fun fn ->
+                        if
+                          String.starts_with ~prefix:"__haven_"
+                            (Llvm.value_name fn)
+                          && List.exists
+                               (fun prefix ->
+                                 String.starts_with ~prefix (Llvm.value_name fn))
+                               [
+                                 "__haven_managed_";
+                                 "__haven_sequence_";
+                                 "__haven_text_";
+                                 "__haven_cstr_";
+                                 "__haven_manual_";
+                                 "__haven_gc_";
+                                 "__haven_rc_";
+                                 "__haven_weak_";
+                                 "__haven_downgrade";
+                                 "__haven_upgrade";
+                                 "__haven_allocation_abort";
+                                 "__haven_require_pointer";
+                               ]
+                        then uses_memory := true)
+                      compiled.llmodule;
+                    if !uses_memory then (
+                      let runtime_file, ch =
+                        Filename.open_temp_file "haven-memory" ".c"
+                      in
+                      output_string ch Haven.Ast.Memory_runtime.source;
+                      close_out ch;
+                      Fun.protect
+                        ~finally:(fun () -> Sys.remove runtime_file)
+                        (fun () ->
+                          run_linker config ~object_file ~output_file
+                            ~extra_sources:[ runtime_file ]))
+                    else
+                      run_linker config ~object_file ~output_file
+                        ~extra_sources:[])
             | None -> assert false)
-        | Emit_core -> assert false)
+        | Emit_memory_runtime | Emit_core -> assert false)
   with
   | Llvm_ir.Error (Some loc, message) ->
       eprintf "%s: llvm: error: %s@." (string_of_loc loc) message;

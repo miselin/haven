@@ -41,7 +41,18 @@ let ty_buffer = node (Core.CustomType { name = ident "Buffer" })
 let ty_buffer_cell = node (Core.CellType ty_buffer)
 let int_lit value = node (Core.Literal (node (Core.Integer value)))
 let nil_expr = node Core.Nil
-let box_buffer_expr = node (Core.BoxType ty_buffer)
+
+let rc_buffer_expr =
+  node
+    (Core.Memory
+       (node
+          {
+            Core.op =
+              Haven_token.Token.Allocate
+                (Haven_token.Token.Rc, Haven_token.Token.ReturnNil);
+            operand = None;
+            ty = Some ty_buffer;
+          }))
 
 let field_expr target ~arrow name =
   node (Core.Field (node { Core.target; arrow; field = ident name }))
@@ -180,13 +191,41 @@ let run () =
   assert_true "expression body emits arithmetic directly in the called function"
     (string_contains expression_ir "add i32");
 
+  let guarded_ir =
+    emit_ir
+      "pub impure fn sut() -> i32 { let mut p = gc new i32; p := { p = nil; \
+       gc_collect(); 7 }; 0 }"
+  in
+  let first_index text needle =
+    let rec loop i =
+      if i + String.length needle > String.length text then
+        failwith ("missing IR: " ^ needle)
+      else if String.sub text i (String.length needle) = needle then i
+      else loop (i + 1)
+    in
+    loop 0
+  in
+  let pin = first_index guarded_ir "call ptr @__haven_gc_pin" in
+  let collect = first_index guarded_ir "call void @__haven_gc_collect" in
+  assert_true "destination pinned before RHS collection" (pin < collect);
+  assert_true "guard has matching runtime cleanup"
+    (string_contains guarded_ir "call void @__haven_gc_unpin");
+  assert_true "allocation failure abort is a terminating branch"
+    (string_contains
+       (emit_ir "pub impure fn sut() -> i32 {let p = gc new! i32; 0}")
+       "call void @__haven_allocation_abort()\n  unreachable");
+  let gc_load_ir = emit_ir "pub impure fn sut(gc i32* p) -> i32 {load p}" in
+  assert_true
+    "GC load resolves pinned payload instead of dereferencing handle directly"
+    (string_contains gc_load_ir "call ptr @__haven_gc_pin"
+    && string_contains gc_load_ir "call void @__haven_gc_unpin");
   let main_ir = emit_ir "pub fn main() -> i32 { 7 }" in
   assert_true "main IR should define main"
     (string_contains main_ir "define i32 @main()");
 
   let string_ir = emit_ir "pub fn main() -> str { \"hi\" }" in
   assert_true "string IR should emit a private constant string global"
-    (string_contains string_ir "private constant [3 x i8] c\"hi\\00\"");
+    (string_contains string_ir "private constant [2 x i32] [i32 104, i32 105]");
 
   let ctor_ir =
     emit_ir
@@ -249,7 +288,7 @@ let run () =
   let native_integer_ir =
     emit_ir
       {|
-pub impure fn printf(str fmt, *) -> i32;
+pub impure fn printf(cstr fmt, *) -> i32;
 
 pub fn accumulator() -> i32 {
   let mut value = 0;
@@ -308,13 +347,15 @@ pub impure fn test() -> i1 { 0 && rhs() }
   assert_true "logical RHS should only be emitted in the conditional block"
     (count_occurrences short_circuit_ir "call i32 @rhs()" = 1);
 
-  let box_ir =
-    emit_ir "pub fn forward(i32^ input) -> i32^ { defer unbox input; input }"
+  let rc_ir =
+    emit_ir
+      "pub impure fn forward(rc i32* input) -> rc i32* { defer load input; \
+       input }"
   in
-  assert_true "box ownership should call box ref"
-    (string_contains box_ir "@__haven_box_ref");
-  assert_true "box ownership should call box unref"
-    (string_contains box_ir "@__haven_box_unref");
+  assert_true "RC ownership should call ref"
+    (string_contains rc_ir "@__haven_rc_ref");
+  assert_true "RC ownership should call unref"
+    (string_contains rc_ir "@__haven_rc_unref");
 
   let intrinsic_ir =
     emit_ir
@@ -494,8 +535,8 @@ extend Buffer with {
   }
 }
 pub impure fn main() -> i32 {
-  let mut boxed = box Buffer(7);
-  boxed = nil;
+  let mut owner = rc new Buffer(7);
+  owner = nil;
   0
 }
 |}
@@ -563,8 +604,8 @@ pub impure fn main() -> i32 {
         (Some
            (block ~result:(int_lit 0)
               [
-                let_stmt ~mut:true "boxed" box_buffer_expr;
-                assign_stmt (node (Core.Identifier (ident "boxed"))) nil_expr;
+                let_stmt ~mut:true "owner" rc_buffer_expr;
+                assign_stmt (node (Core.Identifier (ident "owner"))) nil_expr;
               ]))
   in
   let lifecycle_ir =

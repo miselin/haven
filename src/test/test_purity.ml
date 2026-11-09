@@ -30,7 +30,7 @@ let run () =
     Haven.Parser.parse_string
       {|
 foreign "c" {
-  fn puts(str s) -> i32;
+  fn puts(cstr s) -> i32;
 }
 
 pub fn main() -> i32 {
@@ -51,19 +51,19 @@ pub fn main() -> i32 {
     "foreign purity diagnostic should mention the calling function" "main"
     foreign_pipeline.purity.diagnostics;
 
-  let box_load_pipeline =
+  let rc_load_pipeline =
     parse_to_core
-      "pub fn main() -> i32 { let boxed = box as<i32>(5); load boxed }"
+      "pub fn main() -> i32 { let owner = rc new (as<i32>(5)); load owner }"
     |> Analysis.Pipeline.run_core
   in
-  assert_no_diagnostics "load from box typing"
-    box_load_pipeline.typing.diagnostics;
-  assert_no_diagnostics "load from box semantic"
-    box_load_pipeline.semantic.diagnostics;
-  assert_has_diagnostics "load from box purity"
-    box_load_pipeline.purity.diagnostics;
-  assert_diagnostic_category "load from box purity category" Analysis.Purity
-    box_load_pipeline.purity.diagnostics;
+  assert_no_diagnostics "load from RC owner typing"
+    rc_load_pipeline.typing.diagnostics;
+  assert_no_diagnostics "load from RC owner semantic"
+    rc_load_pipeline.semantic.diagnostics;
+  assert_has_diagnostics "load from RC owner purity"
+    rc_load_pipeline.purity.diagnostics;
+  assert_diagnostic_category "load from RC owner purity category"
+    Analysis.Purity rc_load_pipeline.purity.diagnostics;
 
   let mutate_pipeline =
     parse_to_core

@@ -1,0 +1,49 @@
+// Data-only object contracts for the maintained OCaml compiler.
+cimport "stdio.h";
+pub impure fn __haven_gc_live_objects() -> u64;
+pub impure fn __haven_rc_live_objects() -> u64;
+type GNode = struct { i32 value; gc GNode* next; };
+type RNode = struct { i32 value; rc RNode* child; weak rc RNode* parent; };
+impure fn expired() -> weak rc RNode* {
+    let p = rc new RNode;
+    if p == nil { ret nil; };
+    let weak = downgrade p;
+    move weak
+}
+pub impure fn main() -> i32 {
+    {
+        let a = gc new GNode;
+        let b = gc new GNode;
+        if a == nil || b == nil { ret 1; };
+        a->next = b;
+        b->next = a;
+        gc_collect();
+        if __haven_gc_live_objects() != 2 { ret 2; };
+    };
+    gc_collect();
+    if __haven_gc_live_objects() != 0 { ret 3; };
+    {
+        let mut parent = rc new RNode;
+        let child = rc new RNode;
+        if parent == nil || child == nil { ret 4; };
+        parent->child = child;
+        child->parent = downgrade parent;
+        let alias = parent;
+        let transferred = move parent;
+        with transferred as raw, child as child_raw {
+            raw->value = 7;
+            child_raw->value = 3;
+        };
+        if alias->value + child->value != 10 { ret 5; };
+    };
+    if __haven_rc_live_objects() != 0 { ret 6; };
+    let weak = expired();
+    let upgraded = upgrade weak;
+    if upgraded != nil { ret 7; };
+    let mut samples = new i32[24];
+    if samples == nil { ret 8; };
+    defer free samples;
+    samples[23] = 7;
+    printf("GC cycle collected; RC weak back-link released; weak upgrade expired; manual array = %d\n", samples[23]);
+    0
+}

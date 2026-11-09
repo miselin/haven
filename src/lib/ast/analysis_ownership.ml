@@ -19,6 +19,7 @@ module Ownership = struct
     typed : typing_result;
     type_env : type_env;
     mutable actions_rev : ownership_action list;
+    mutable return_expected : resolved_ty option;
     mutable diagnostics_rev : diagnostic list;
   }
 
@@ -110,7 +111,7 @@ module Ownership = struct
     List.iter (emit_release_subject state anchor reason) scope.owned
 
   let resolved_contains_ownership state loc ty =
-    resolved_contains_box_ownership state.type_env [] loc ty
+    resolved_contains_ownership state.type_env [] loc ty
 
   let resolved_type_of_param state (param : Core.param) =
     resolve_core_type state.type_env [] [] param.loc param.value.ty
@@ -211,8 +212,9 @@ module Ownership = struct
     if not (resolved_contains_ownership state expr.loc expected) then ()
     else
       match expr.value with
+      | Core.Memory _ -> ()
       | Core.Nil | Core.Zero | Core.Fill _ -> ()
-      | Core.BoxExpr _ | Core.BoxType _ | Core.BoxConstruct _ -> ()
+      | Core.ConstructAllocation _ -> ()
       | Core.Call call ->
           emit_retains_for_expected_enum_call state reason expected call
       | Core.As cast ->
@@ -283,11 +285,45 @@ module Ownership = struct
 
   let rec visit_expression state scopes (expr : Core.expression) =
     match expr.value with
-    | Core.Identifier _ | Core.Nil | Core.Zero | Core.SizeType _
-    | Core.BoxType _ ->
-        ()
-    | Core.BoxConstruct box ->
-        List.iter (visit_expression state scopes) box.value.args
+    | Core.Memory mem ->
+        Option.iter
+          (fun operand ->
+            visit_expression state scopes operand;
+            match (mem.value.op, expr_resolved_type state operand) with
+            | Allocate _, Some inner ->
+                emit_retains_for_transfer state BindingInit inner operand
+            | _ -> ())
+          mem.value.operand
+    | Core.Identifier _ | Core.Nil | Core.Zero | Core.SizeType _ -> ()
+    | Core.ConstructAllocation allocation -> (
+        List.iter (visit_expression state scopes) allocation.value.args;
+        match
+          resolve_core_type state.type_env [] [] allocation.loc
+            allocation.value.ty
+        with
+        | Some inner when Collection_types.is_opaque inner ->
+            List.iter
+              (fun arg ->
+                Option.iter
+                  (fun ty -> emit_retains_for_transfer state CallArg ty arg)
+                  (expr_resolved_type state arg))
+              allocation.value.args
+        | Some (ResolvedNamed (name, _)) -> (
+            match lookup_type_lifecycle state.type_env name with
+            | Some { construct = Some fn; _ } ->
+                List.iteri
+                  (fun i arg ->
+                    Option.iter
+                      (fun (param : Core.param) ->
+                        Option.iter
+                          (fun expected ->
+                            emit_retains_for_transfer state CallArg expected arg)
+                          (resolve_core_type state.type_env [] [] param.loc
+                             param.value.ty))
+                      (List.nth_opt (lifecycle_user_params fn) i))
+                  allocation.value.args
+            | _ -> ())
+        | _ -> ())
     | Core.Literal literal -> (
         match literal.value with
         | Core.Vector vec ->
@@ -302,8 +338,6 @@ module Ownership = struct
     | Core.Fill inner
     | Core.ToBool inner
     | Core.SizeExpr inner
-    | Core.BoxExpr inner
-    | Core.Unbox inner
     | Core.Ref inner
     | Core.Load inner ->
         visit_expression state scopes inner
@@ -311,7 +345,10 @@ module Ownership = struct
     | Core.Binary binary ->
         visit_expression state scopes binary.value.left;
         visit_expression state scopes binary.value.right
-    | Core.Block block -> ignore (visit_block_impl state scopes block ())
+    | Core.Block block ->
+        ignore
+          (visit_block_impl state scopes block
+             ~return_expected:state.return_expected ())
     | Core.Initializer init ->
         List.iter (visit_expression state scopes) init.value.exprs
     | Core.As cast -> visit_expression state scopes cast.value.inner
@@ -343,8 +380,8 @@ module Ownership = struct
         visit_expression state scopes write.value.target;
         visit_expression state scopes write.value.value;
         match expr_resolved_type state write.value.target with
+        | Some (ResolvedManaged ((Gc | Rc), expected))
         | Some (ResolvedPointer expected)
-        | Some (ResolvedBox expected)
         | Some (ResolvedCell expected) ->
             emit_retains_for_transfer state MutateValue expected
               write.value.value;
@@ -374,7 +411,7 @@ module Ownership = struct
     | Core.Break ->
         emit_release_to_loop state
           (BeforeStmt (statement_id stmt))
-          ~include_loop:true scopes;
+          ~include_loop:false scopes;
         scopes
     | Core.Continue ->
         emit_release_to_loop state
@@ -464,6 +501,7 @@ module Ownership = struct
           in
           resolve_core_type state.type_env [] [] fn.loc core_ty
         in
+        state.return_expected <- return_expected;
         let params =
           List.filter_map
             (owned_param_of_decl state)
@@ -507,6 +545,7 @@ module Ownership = struct
         typed;
         type_env = type_env_of_program typed.program.program;
         actions_rev = [];
+        return_expected = None;
         diagnostics_rev = [];
       }
     in

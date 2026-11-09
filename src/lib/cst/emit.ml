@@ -127,8 +127,7 @@ let rec emit_expression ?(ctx_prec = 0) ~indent ~comments fmt expr =
   let self_prec =
     match expr.value with
     | Binary b -> binary_precedence (unwrap b).op
-    | Fill _ | Unary _ | BoxExpr _ | BoxType _ | Unbox _ | Ref _ | Load _ ->
-        unary_precedence
+    | Memory _ | Fill _ | Unary _ | Ref _ | Load _ -> unary_precedence
     | Call _ | Index _ | Field _ -> postfix_precedence
     | _ -> primary_precedence
   in
@@ -193,15 +192,32 @@ let rec emit_expression ?(ctx_prec = 0) ~indent ~comments fmt expr =
       fprintf fmt " %a" (emit_block ~indent ~comments) map.value.body
   | If i -> emit_if_expr ~indent ~comments fmt i
   | Match m -> emit_match_expr ~indent ~comments fmt m
-  | BoxExpr e ->
-      fprintf fmt "box %a"
-        (emit_expression ~ctx_prec:unary_precedence ~indent ~comments)
-        e
-  | BoxType t -> fprintf fmt "box %a" emit_type t
-  | Unbox e ->
-      fprintf fmt "unbox %a"
-        (emit_expression ~ctx_prec:unary_precedence ~indent ~comments)
-        e
+  | Memory mem ->
+      fprintf fmt "%s" (memory_operation_to_string mem.value.op);
+      Option.iter (fun ty -> fprintf fmt " %a" emit_type ty) mem.value.ty;
+      Option.iter
+        (fun e ->
+          match mem.value.op with
+          | Allocate _ ->
+              fprintf fmt " (%a)"
+                (emit_expression ~ctx_prec:0 ~indent ~comments)
+                e
+          | _ ->
+              fprintf fmt " %a"
+                (emit_expression ~ctx_prec:unary_precedence ~indent ~comments)
+                e)
+        mem.value.operand;
+      if mem.value.op = Collect then fprintf fmt "()"
+  | With w ->
+      fprintf fmt "%swith " (if w.value.unsafe then "unsafe " else "");
+      List.iteri
+        (fun i (source, name) ->
+          if i > 0 then fprintf fmt ", ";
+          fprintf fmt "%a as %a"
+            (emit_expression ~ctx_prec:0 ~indent ~comments)
+            source emit_identifier name)
+        w.value.leases;
+      fprintf fmt " %a" (emit_block ~indent ~comments) w.value.body
   | Ref e ->
       fprintf fmt "ref %a"
         (emit_expression ~ctx_prec:unary_precedence ~indent ~comments)
@@ -306,8 +322,9 @@ and emit_type fmt ty =
       fprintf fmt "%sFunction<(%a) -> %a>"
         (if f.vararg then "VA" else "")
         emit_type_list f.param_types emit_type f.return_type
+  | ManagedType (kind, inner) ->
+      fprintf fmt "%s%a*" (memory_kind_to_string kind) emit_type inner
   | PointerType p -> fprintf fmt "%a *" emit_type p
-  | BoxType b -> fprintf fmt "%a^" emit_type b
   | ArrayType a ->
       fprintf fmt "%a[%a]" emit_type a.value.element
         (emit_literal ~comments:empty_comments)
@@ -321,8 +338,14 @@ and emit_type_list fmt l =
 
 and emit_call ~indent ~comments fmt c_node =
   let c = unwrap c_node in
+  let target_precedence =
+    match c.target.value with
+    | Memory { value = { op = Allocate _; ty = Some _; operand = None }; _ } ->
+        0
+    | _ -> postfix_precedence
+  in
   fprintf fmt "%a(%a)"
-    (emit_expression ~ctx_prec:postfix_precedence ~indent ~comments)
+    (emit_expression ~ctx_prec:target_precedence ~indent ~comments)
     c.target
     (pp_print_list
        ~pp_sep:(fun fmt () -> fprintf fmt ", ")

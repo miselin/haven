@@ -58,7 +58,7 @@ and haven_type_desc =
   | CellType of haven_type
   | FunctionType of function_type
   | PointerType of haven_type
-  | BoxType of haven_type
+  | ManagedType of memory_kind * haven_type
   | ArrayType of array_type
   | TemplatedType of templated_type
 
@@ -207,10 +207,8 @@ and expression_desc =
   | Zero
   | Fill of expression
   | Match of match_expr
-  | BoxExpr of expression
-  | BoxType of haven_type
-  | BoxConstruct of box_construct
-  | Unbox of expression
+  | Memory of memory_expr
+  | ConstructAllocation of allocation_construct
   | Ref of expression
   | Load of expression
   | Call of call
@@ -219,9 +217,23 @@ and expression_desc =
   | Assign of write
   | Mutate of write
 
+and memory_expr_desc = {
+  op : memory_operation;
+  operand : expression option;
+  ty : haven_type option;
+}
+
+and memory_expr = memory_expr_desc node
 and expression = expression_desc node
-and box_construct_desc = { ty : haven_type; args : expression list }
-and box_construct = box_construct_desc node
+
+and allocation_construct_desc = {
+  kind : memory_kind;
+  failure : allocation_failure;
+  ty : haven_type;
+  args : expression list;
+}
+
+and allocation_construct = allocation_construct_desc node
 and call_desc = { target : expression; params : expression list }
 and call = call_desc node
 and index_desc = { target : expression; index : expression }

@@ -1,3 +1,4 @@
+open Haven_token.Token
 open Analysis_types
 module ConstantFold = Analysis_cfold.ConstantFold
 
@@ -117,12 +118,11 @@ module Assert = struct
       | Core.Block _ -> "{ ... }"
       | Core.Initializer _ -> "{ ... }"
       | Core.Match _ -> "match { ... }"
-      | Core.BoxExpr inner -> "box " ^ render_expression ~ctx_prec:11 inner
-      | Core.BoxType _ -> "box <type>"
-      | Core.BoxConstruct box ->
-          Printf.sprintf "box <type>(%s)"
-            (String.concat ", " (List.map render_expression box.value.args))
-      | Core.Unbox inner -> "unbox " ^ render_expression ~ctx_prec:11 inner
+      | Core.Memory mem -> memory_operation_to_string mem.value.op
+      | Core.ConstructAllocation allocation ->
+          Printf.sprintf "rc new <type>(%s)"
+            (String.concat ", "
+               (List.map render_expression allocation.value.args))
       | Core.Ref inner -> "ref " ^ render_expression ~ctx_prec:11 inner
       | Core.Load inner -> "load " ^ render_expression ~ctx_prec:11 inner
       | Core.Assign write ->
@@ -190,10 +190,7 @@ module Assert = struct
           (render_specialized_expression state cast.value.inner)
     | Core.SizeExpr inner ->
         Printf.sprintf "size(%s)" (render_specialized_expression state inner)
-    | Core.BoxExpr inner ->
-        "box " ^ render_specialized_expression ~ctx_prec:11 state inner
-    | Core.Unbox inner ->
-        "unbox " ^ render_specialized_expression ~ctx_prec:11 state inner
+    | Core.Memory mem -> memory_operation_to_string mem.value.op
     | Core.Ref inner ->
         "ref " ^ render_specialized_expression ~ctx_prec:11 state inner
     | Core.Load inner ->
@@ -206,14 +203,14 @@ module Assert = struct
         Printf.sprintf "%s := %s"
           (render_specialized_expression state write.value.target)
           (render_specialized_expression state write.value.value)
-    | Core.BoxConstruct box ->
-        Printf.sprintf "box <type>(%s)"
+    | Core.ConstructAllocation allocation ->
+        Printf.sprintf "rc new <type>(%s)"
           (String.concat ", "
              (List.map
                 (fun expr -> render_specialized_expression state expr)
-                box.value.args))
+                allocation.value.args))
     | Core.Literal _ | Core.Identifier _ | Core.Block _ | Core.Initializer _
-    | Core.Match _ | Core.BoxType _ | Core.SizeType _ | Core.Nil | Core.Zero ->
+    | Core.Match _ | Core.SizeType _ | Core.Nil | Core.Zero ->
         render_expression ~ctx_prec expr
 
   let assert_context (compile_assert : Core.compile_assert) suffix =

@@ -91,12 +91,20 @@ module Verify = struct
   and verify_expression state (expr : Core.expression) =
     let verify_subexprs () =
       match expr.value with
+      | Core.Memory mem -> (
+          Option.iter (verify_expression state) mem.value.operand;
+          Option.iter
+            (verify_declared_type state mem.loc "allocation type")
+            mem.value.ty;
+          match (mem.value.op, mem.value.ty) with
+          | Allocate (Rc, _), Some ty ->
+              verify_default_constructible state expr.loc "RC type construction"
+                ty
+          | _ -> ())
       | Core.Identifier _ | Core.Literal _ | Core.Nil | Core.Zero -> ()
       | Core.Fill inner
       | Core.ToBool inner
       | Core.SizeExpr inner
-      | Core.BoxExpr inner
-      | Core.Unbox inner
       | Core.Ref inner
       | Core.Load inner ->
           verify_expression state inner
@@ -113,13 +121,10 @@ module Verify = struct
           verify_expression state cast.value.inner
       | Core.SizeType ty ->
           verify_declared_type state expr.loc "embedded type expression" ty
-      | Core.BoxType ty ->
-          verify_declared_type state expr.loc "embedded type expression" ty;
-          verify_default_constructible state expr.loc "box type construction" ty
-      | Core.BoxConstruct box ->
+      | Core.ConstructAllocation allocation ->
           verify_declared_type state expr.loc "embedded type expression"
-            box.value.ty;
-          List.iter (verify_expression state) box.value.args
+            allocation.value.ty;
+          List.iter (verify_expression state) allocation.value.args
       | Core.Match match_expr ->
           verify_expression state match_expr.value.expr;
           List.iter

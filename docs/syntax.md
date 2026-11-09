@@ -884,9 +884,21 @@ referenced by:
 * vec_literal
 * vec_literal_tail
 
-**unary_prefix:**
+Explicit memory forms (the programmer reference defines their lifetime rules):
 
-![unary_prefix](diagram/unary_prefix.svg)
+```ebnf
+allocation_expr ::= ('gc' | 'rc')? 'new' '!'? type
+                  | ('gc' | 'rc')? 'new' '!'? '(' expr ')'
+                  | 'rc' 'new' '!'? type '(' args? ')'
+memory_prefix ::= 'free' | 'move' | 'downgrade' | 'upgrade'
+managed_type ::= ('gc' | 'rc' | 'weak' 'rc') type_primary '*'
+```
+
+`gc_collect()` is a reserved zero-argument collection operation. Statement leases
+use `with owner as raw, other as other_raw { ... };`, optionally prefixed `unsafe`.
+The retired allocation/read keywords and caret type suffix no longer parse.
+
+**unary_prefix:**
 
 ```
 unary_prefix
@@ -894,9 +906,7 @@ unary_prefix
            | '-'
            | '~'
            | 'load'
-           | 'unbox'
            | 'ref'
-           | 'box'
            | 'fill'
 ```
 
@@ -1366,12 +1376,9 @@ referenced by:
 
 **type_suffix:**
 
-![type_suffix](diagram/type_suffix.svg)
-
 ```
 type_suffix
          ::= '*'
-           | '^'
            | array_suffix
 ```
 
@@ -1854,3 +1861,12 @@ See [fold semantics](language.md#fold-expression) for evaluation order, accumula
 | `fill scalar` | contextual vector/matrix type | numeric scalar once | replicate scalar to every cell |
 
 These forms add no dynamic collection storage, implicit in-place update, allocator, closure or parallel execution model. Map/fold body controls and result types are checked even for empty arrays. See the programmer reference for exact restrictions and numeric-range behavior.
+
+### Opaque collections and immutable text
+
+`list T` is shorthand for `list::<T>` when T is a primary type. Use the generic
+spelling for qualified pointer elements: `rc new list::<rc Node*>`. Only owner
+pointers are list values. Raw/RC/GC list and text constructor forms all accept
+`new!`; there is no default collection heap. `str` literals default to Unicode
+scalar text; expected `cstr` contexts select immutable NUL-terminated bytes. See
+[the executable reference](language.md#strings) for operations and failure rules.

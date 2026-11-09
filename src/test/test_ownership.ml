@@ -1,72 +1,71 @@
 open Test_support
 
 let run () =
-  let box_copy_pipeline =
+  let rc_copy_pipeline =
     parse_to_core
-      "pub fn main() -> i32 { let boxed = box as<i32>(5); let inner = unbox \
-       boxed; inner }"
+      "pub impure fn main() -> i32 { let owner = rc new (as<i32>(5)); let \
+       inner = load owner; inner }"
     |> Analysis.Pipeline.run_core
   in
-  assert_no_diagnostics "unbox copies in value contexts typing"
-    box_copy_pipeline.typing.diagnostics;
-  assert_no_diagnostics "unbox copies in value contexts verify"
-    box_copy_pipeline.verify.diagnostics;
-  assert_no_diagnostics "unbox copies in value contexts semantic"
-    box_copy_pipeline.semantic.diagnostics;
-  let inner_binding = find_let_binding_at 1 box_copy_pipeline.core in
+  assert_no_diagnostics "load copies in value contexts typing"
+    rc_copy_pipeline.typing.diagnostics;
+  assert_no_diagnostics "load copies in value contexts verify"
+    rc_copy_pipeline.verify.diagnostics;
+  assert_no_diagnostics "load copies in value contexts semantic"
+    rc_copy_pipeline.semantic.diagnostics;
+  let inner_binding = find_let_binding_at 1 rc_copy_pipeline.core in
   let inner_binding_ann =
-    Hashtbl.find box_copy_pipeline.typing.annotations.bindings
+    Hashtbl.find rc_copy_pipeline.typing.annotations.bindings
       (Analysis.binding_id inner_binding)
   in
   (match inner_binding_ann.resolved_type with
   | Some (Analysis.ResolvedInt (_, _)) -> ()
   | _ ->
-      failwith "expected let inner = unbox boxed to infer a copied inner value");
+      failwith "expected let inner = load owner to infer a copied inner value");
 
-  let box_cell_pipeline =
+  let scoped_raw_pipeline =
     parse_to_core
-      "pub fn main() -> i32 { let boxed = box as<i32>(5); let Cell<i32> inner \
-       = unbox boxed; load inner }"
+      "pub impure fn main() -> i32 { let owner = rc new (as<i32>(5)); with \
+       owner as raw { let alias = raw; let value = load alias; }; 0 }"
     |> Analysis.Pipeline.run_core
   in
-  assert_no_diagnostics "unbox preserves cell when requested typing"
-    box_cell_pipeline.typing.diagnostics;
-  assert_no_diagnostics "unbox preserves cell when requested semantic"
-    box_cell_pipeline.semantic.diagnostics;
-  let cell_binding = find_let_binding_at 1 box_cell_pipeline.core in
-  let cell_binding_ann =
-    Hashtbl.find box_cell_pipeline.typing.annotations.bindings
-      (Analysis.binding_id cell_binding)
-  in
-  (match cell_binding_ann.resolved_type with
-  | Some (Analysis.ResolvedCell (Analysis.ResolvedInt (_, _))) -> ()
-  | _ ->
-      failwith "expected explicit Cell binding to preserve the unbox reference");
+  List.iter
+    (assert_no_diagnostics "scoped raw alias copies payload")
+    [
+      scoped_raw_pipeline.typing.diagnostics;
+      scoped_raw_pipeline.semantic.diagnostics;
+      scoped_raw_pipeline.ownership.diagnostics;
+    ];
 
-  let box_arg_pipeline =
+  let rc_arg_pipeline =
     parse_to_core
-      "fn take(i32 value) -> i32 { value } pub fn main() -> i32 { let boxed = \
-       box as<i32>(5); take(unbox boxed) }"
+      "fn take(i32 value) -> i32 { value } pub impure fn main() -> i32 { let \
+       owner = rc new (as<i32>(5)); take(load owner) }"
     |> Analysis.Pipeline.run_core
   in
-  assert_no_diagnostics "unbox passed by copied value typing"
-    box_arg_pipeline.typing.diagnostics;
-  assert_no_diagnostics "unbox passed by copied value semantic"
-    box_arg_pipeline.semantic.diagnostics;
+  assert_no_diagnostics "load passed by copied value typing"
+    rc_arg_pipeline.typing.diagnostics;
+  assert_no_diagnostics "load passed by copied value semantic"
+    rc_arg_pipeline.semantic.diagnostics;
 
-  let box_cell_arg_pipeline =
+  let scoped_raw_arg_pipeline =
     parse_to_core
-      "fn take(Cell<i32> value) -> i32 { load value } pub fn main() -> i32 { \
-       let boxed = box as<i32>(5); take(unbox boxed) }"
+      "impure fn take(i32* value) -> i32 { load value } pub impure fn main() \
+       -> i32 { let owner = rc new (as<i32>(5)); let mut answer = 0; unsafe \
+       with owner as raw { answer = take(raw); }; answer }"
     |> Analysis.Pipeline.run_core
   in
-  assert_no_diagnostics "unbox passed as cell typing"
-    box_cell_arg_pipeline.typing.diagnostics;
-  assert_no_diagnostics "unbox passed as cell semantic"
-    box_cell_arg_pipeline.semantic.diagnostics;
+  List.iter
+    (assert_no_diagnostics "native raw helper requires explicit unsafe lease")
+    [
+      scoped_raw_arg_pipeline.typing.diagnostics;
+      scoped_raw_arg_pipeline.semantic.diagnostics;
+      scoped_raw_arg_pipeline.ownership.diagnostics;
+      scoped_raw_arg_pipeline.purity.diagnostics;
+    ];
 
   let ownership_binding_pipeline =
-    parse_to_core "pub fn main(i32^ input) -> void { let alias = input; }"
+    parse_to_core "pub fn main(rc i32* input) -> void { let alias = input; }"
     |> Analysis.Pipeline.run_core
   in
   assert_no_diagnostics "ownership binding typing"
@@ -77,7 +76,7 @@ let run () =
     ownership_binding_pipeline.semantic.diagnostics;
   assert_no_diagnostics "ownership binding ownership"
     ownership_binding_pipeline.ownership.diagnostics;
-  assert_has_ownership_action "binding init should retain shared box handles"
+  assert_has_ownership_action "binding init should retain shared RC handles"
     (fun action ->
       match (action.Analysis.kind, action.reason, action.subject) with
       | ( Analysis.Retain,
@@ -86,7 +85,7 @@ let run () =
           true
       | _ -> false)
     ownership_binding_pipeline.ownership.actions;
-  assert_has_ownership_action "binding scope exit should release box bindings"
+  assert_has_ownership_action "binding scope exit should release RC bindings"
     (fun action ->
       match (action.Analysis.kind, action.reason, action.subject) with
       | Analysis.Release, Analysis.ScopeExit, Analysis.OwnershipBinding "alias"
@@ -94,7 +93,7 @@ let run () =
           true
       | _ -> false)
     ownership_binding_pipeline.ownership.actions;
-  assert_has_ownership_action "function exit should release box params"
+  assert_has_ownership_action "function exit should release RC params"
     (fun action ->
       match (action.Analysis.kind, action.reason, action.subject) with
       | Analysis.Release, Analysis.FunctionExit, Analysis.OwnershipParam "input"
@@ -104,7 +103,7 @@ let run () =
     ownership_binding_pipeline.ownership.actions;
 
   let ownership_return_pipeline =
-    parse_to_core "fn forward(i32^ input) -> i32^ { input }"
+    parse_to_core "fn forward(rc i32* input) -> rc i32* { input }"
     |> Analysis.Pipeline.run_core
   in
   assert_no_diagnostics "ownership return typing"
@@ -113,7 +112,7 @@ let run () =
     ownership_return_pipeline.semantic.diagnostics;
   assert_no_diagnostics "ownership return ownership"
     ownership_return_pipeline.ownership.diagnostics;
-  assert_has_ownership_action "returning a shared box should retain it first"
+  assert_has_ownership_action "returning a shared RC should retain it first"
     (fun action ->
       match (action.Analysis.kind, action.reason, action.subject) with
       | ( Analysis.Retain,
@@ -156,8 +155,8 @@ let run () =
 
   let ownership_call_pipeline =
     parse_to_core
-      "fn consume(i32^ value) -> void { } pub fn main(i32^ input) -> void { \
-       consume(input); }"
+      "fn consume(rc i32* value) -> void { } pub fn main(rc i32* input) -> \
+       void { consume(input); }"
     |> Analysis.Pipeline.run_core
   in
   assert_no_diagnostics "ownership call typing"
@@ -167,7 +166,7 @@ let run () =
   assert_no_diagnostics "ownership call ownership"
     ownership_call_pipeline.ownership.diagnostics;
   assert_has_ownership_action
-    "passing a shared box should retain it for the call"
+    "passing a shared RC should retain it for the call"
     (fun action ->
       match (action.Analysis.kind, action.reason, action.subject) with
       | ( Analysis.Retain,
@@ -179,8 +178,8 @@ let run () =
 
   let ownership_assign_pipeline =
     parse_to_core
-      "pub fn main(i32^ left, i32^ right) -> void { let mut alias = left; \
-       alias = right; }"
+      "pub fn main(rc i32* left, rc i32* right) -> void { let mut alias = \
+       left; alias = right; }"
     |> Analysis.Pipeline.run_core
   in
   assert_no_diagnostics "ownership assign typing"
@@ -190,7 +189,7 @@ let run () =
   assert_no_diagnostics "ownership assign ownership"
     ownership_assign_pipeline.ownership.diagnostics;
   assert_has_ownership_action
-    "assignment should retain shared incoming box values"
+    "assignment should retain shared incoming RC values"
     (fun action ->
       match (action.Analysis.kind, action.reason, action.subject) with
       | ( Analysis.Retain,
@@ -200,7 +199,7 @@ let run () =
       | _ -> false)
     ownership_assign_pipeline.ownership.actions;
   assert_has_ownership_action
-    "assignment should release the overwritten box target"
+    "assignment should release the overwritten RC target"
     (fun action ->
       match (action.Analysis.kind, action.reason, action.subject) with
       | ( Analysis.Release,

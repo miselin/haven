@@ -84,8 +84,9 @@ and pp_type fmt ty =
       fprintf fmt "%sFunction<(%a) -> %a>"
         (if f.vararg then "VA" else "")
         pp_type_list f.param_types pp_type f.return_type
+  | ManagedType (kind, inner) ->
+      fprintf fmt "%s%a*" (memory_kind_to_string kind) pp_type inner
   | PointerType p -> fprintf fmt "Pointer<%a>" pp_type p
-  | BoxType b -> fprintf fmt "Box<%a>" pp_type b
   | ArrayType a ->
       fprintf fmt "Array<%a, %a>" pp_literal a.value.count pp_type
         a.value.element
@@ -134,9 +135,12 @@ and pp_expression fmt expr =
         map.value.index pp_block map.value.body
   | If i -> pp_if_expr fmt i
   | Match m -> pp_match_expr fmt m
-  | BoxExpr e -> fprintf fmt "Box(expr=%a)" pp_expression e
-  | BoxType t -> fprintf fmt "Box(type=%a)" pp_type t
-  | Unbox e -> fprintf fmt "Unbox(%a)" pp_expression e
+  | Memory mem ->
+      fprintf fmt "%s" (memory_operation_to_string mem.value.op);
+      Option.iter
+        (fun e -> fprintf fmt "(%a)" pp_expression e)
+        mem.value.operand
+  | With _ -> fprintf fmt "With(...)"
   | Ref e -> fprintf fmt "Ref(%a)" pp_expression e
   | Load e -> fprintf fmt "Load(%a)" pp_expression e
   | Call c_node ->

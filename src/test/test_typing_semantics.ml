@@ -558,15 +558,15 @@ pub fn sut() -> i32 {
   assert_no_diagnostics "pointer nil comparison semantic"
     nil_pointer_compare_pipeline.semantic.diagnostics;
 
-  let nil_box_compare_pipeline =
+  let nil_rc_compare_pipeline =
     parse_to_core
-      "pub fn main(i32^ boxed) -> i32 { if boxed != nil { 1 } else { 0 } }"
+      "pub fn main(rc i32* owner) -> i32 { if owner != nil { 1 } else { 0 } }"
     |> Analysis.Pipeline.run_core
   in
-  assert_no_diagnostics "box nil comparison typing"
-    nil_box_compare_pipeline.typing.diagnostics;
-  assert_no_diagnostics "box nil comparison semantic"
-    nil_box_compare_pipeline.semantic.diagnostics;
+  assert_no_diagnostics "RC nil comparison typing"
+    nil_rc_compare_pipeline.typing.diagnostics;
+  assert_no_diagnostics "RC nil comparison semantic"
+    nil_rc_compare_pipeline.semantic.diagnostics;
 
   let nil_string_compare_pipeline =
     parse_to_core
@@ -590,9 +590,9 @@ pub fn sut() -> i32 {
     parse_to_core
       {|
 pub fn main() -> i32 {
-  let mut boxed = box as<i32>(5);
-  boxed = nil;
-  if boxed == nil {
+  let mut owner = rc new (as<i32>(5));
+  owner = nil;
+  if owner == nil {
     0
   } else {
     1
@@ -601,9 +601,9 @@ pub fn main() -> i32 {
 |}
     |> Analysis.Pipeline.run_core
   in
-  assert_no_diagnostics "nil comparison after box assignment typing"
+  assert_no_diagnostics "nil comparison after RC assignment typing"
     nil_after_assignment_pipeline.typing.diagnostics;
-  assert_no_diagnostics "nil comparison after box assignment semantic"
+  assert_no_diagnostics "nil comparison after RC assignment semantic"
     nil_after_assignment_pipeline.semantic.diagnostics;
 
   let nil_in_defer_pipeline =

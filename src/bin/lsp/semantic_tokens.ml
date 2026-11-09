@@ -164,8 +164,16 @@ let keyword_strings =
     "import";
     "cimport";
     "size";
-    "box";
-    "unbox";
+    "new";
+    "gc";
+    "rc";
+    "weak";
+    "free";
+    "move";
+    "unsafe";
+    "downgrade";
+    "upgrade";
+    "gc_collect";
     "intrinsic";
     "foreign";
     "data";

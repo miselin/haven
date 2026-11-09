@@ -118,9 +118,9 @@ impure fn render(Framebuffer *fb, float angle) -> void {
 }
 
 pub impure fn main() -> i32 {
-    let framebuffer = as<Framebuffer*>(malloc(size<Framebuffer>));
+    let framebuffer = new Framebuffer;
     if framebuffer == nil { ret 1; };
-    defer { free(as<void*>(framebuffer)); };
+    defer free framebuffer;
     iter each frame of 0:(FRAMES - 1) {
         let angle = as<float>(frame) * 6.283185307 / as<float>(FRAMES);
         render(framebuffer, angle);

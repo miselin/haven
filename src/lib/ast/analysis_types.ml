@@ -14,7 +14,6 @@ type type_class =
   | TypeClassVoid
   | TypeClassNil
   | TypeClassPointer
-  | TypeClassBox
   | TypeClassArray
   | TypeClassVector
   | TypeClassMatrix
@@ -51,7 +50,7 @@ type resolved_ty =
   | ResolvedString
   | ResolvedVoid
   | ResolvedPointer of resolved_ty
-  | ResolvedBox of resolved_ty
+  | ResolvedManaged of memory_kind * resolved_ty
   | ResolvedCell of resolved_ty
   | ResolvedArray of resolved_ty * int
   | ResolvedVec of vec_type
@@ -193,7 +192,11 @@ let expr_id (expr : Core.expression) = scoped_node_id expr
 let binding_id (binding : Core.let_stmt) = scoped_node_id binding
 let statement_id (stmt : Core.statement) = scoped_node_id stmt
 let block_id (block : Core.block) = scoped_node_id block
-let function_id (fn : Core.function_decl) = scoped_node_id fn
+
+(* Synthesized lifecycle functions share their type declaration's source span.
+   Keep their cleanup anchors distinct even when those spans coincide. *)
+let function_id (fn : Core.function_decl) =
+  fn.value.name.value ^ "::" ^ scoped_node_id fn
 
 let mk_type loc value : Core.haven_type =
   { Core.value; loc; analysis_scope = None }
@@ -229,12 +232,12 @@ let numeric_type loc signedness bits =
   mk_type loc (Core.NumericType { signedness; bits })
 
 let pointer_type loc inner = mk_type loc (Core.PointerType inner)
-let box_type loc inner = mk_type loc (Core.BoxType inner)
 
 let rec type_has_specialization_hole (ty : Core.haven_type) =
   match ty.value with
   | Core.VecHoleType | Core.MatrixHoleType -> true
-  | Core.CellType inner | Core.PointerType inner | Core.BoxType inner ->
+  | Core.ManagedType (_, inner) | Core.CellType inner | Core.PointerType inner
+    ->
       type_has_specialization_hole inner
   | Core.ArrayType arr -> type_has_specialization_hole arr.value.element
   | Core.FunctionType fn ->
@@ -260,7 +263,7 @@ let type_class_of_type (ty : Core.haven_type) =
   | Core.StringType -> [ TypeClassString ]
   | Core.VoidType -> [ TypeClassVoid ]
   | Core.PointerType _ -> [ TypeClassPointer ]
-  | Core.BoxType _ -> [ TypeClassBox ]
+  | Core.ManagedType _ -> [ TypeClassPointer ]
   | Core.ArrayType _ -> [ TypeClassArray ]
   | Core.VecType _ -> [ TypeClassVector ]
   | Core.MatrixType _ -> [ TypeClassMatrix ]
@@ -348,9 +351,9 @@ let rec equal_type (left : Core.haven_type) (right : Core.haven_type) =
       true
   | Core.CustomType a, Core.CustomType b ->
       String.equal a.name.value b.name.value
-  | Core.CellType a, Core.CellType b
-  | Core.PointerType a, Core.PointerType b
-  | Core.BoxType a, Core.BoxType b ->
+  | Core.ManagedType (ka, a), Core.ManagedType (kb, b) ->
+      ka = kb && equal_type a b
+  | Core.CellType a, Core.CellType b | Core.PointerType a, Core.PointerType b ->
       equal_type a b
   | Core.FunctionType a, Core.FunctionType b ->
       a.value.vararg = b.value.vararg
@@ -374,8 +377,8 @@ let is_numeric_type (ty : Core.haven_type) =
 
 let is_scalar_truthy_type (ty : Core.haven_type) =
   match ty.value with
-  | Core.NumericType _ | Core.FloatType | Core.PointerType _ | Core.BoxType _
-  | Core.CellType _ ->
+  | Core.ManagedType _ | Core.NumericType _ | Core.FloatType
+  | Core.PointerType _ | Core.CellType _ ->
       true
   | _ -> false
 
@@ -386,8 +389,9 @@ let rec equal_resolved_type left right =
   | ResolvedString, ResolvedString
   | ResolvedVoid, ResolvedVoid ->
       true
+  | ResolvedManaged (kl, left), ResolvedManaged (kr, right) ->
+      kl = kr && equal_resolved_type left right
   | ResolvedPointer left, ResolvedPointer right
-  | ResolvedBox left, ResolvedBox right
   | ResolvedCell left, ResolvedCell right ->
       equal_resolved_type left right
   | ResolvedArray (le, lc), ResolvedArray (re, rc) ->
@@ -412,7 +416,8 @@ let rec core_type_of_resolved_ty loc = function
   | ResolvedVoid -> void_type loc
   | ResolvedPointer inner ->
       pointer_type loc (core_type_of_resolved_ty loc inner)
-  | ResolvedBox inner -> box_type loc (core_type_of_resolved_ty loc inner)
+  | ResolvedManaged (kind, inner) ->
+      mk_type loc (Core.ManagedType (kind, core_type_of_resolved_ty loc inner))
   | ResolvedCell inner ->
       mk_type loc (Core.CellType (core_type_of_resolved_ty loc inner))
   | ResolvedArray (inner, count) ->
@@ -471,7 +476,8 @@ let rec string_of_resolved_ty = function
   | ResolvedVecHole -> "vec?"
   | ResolvedMatrixHole -> "mat?"
   | ResolvedPointer inner -> string_of_resolved_ty inner ^ "*"
-  | ResolvedBox inner -> string_of_resolved_ty inner ^ "^"
+  | ResolvedManaged (kind, inner) ->
+      memory_kind_to_string kind ^ string_of_resolved_ty inner ^ "*"
   | ResolvedCell inner -> "cell<" ^ string_of_resolved_ty inner ^ ">"
   | ResolvedArray (inner, count) ->
       Printf.sprintf "%s[%d]" (string_of_resolved_ty inner) count
@@ -497,7 +503,10 @@ let resolved_is_matrix = function
   | _ -> false
 
 let resolved_is_pointerish = function
-  | ResolvedPointer _ | ResolvedBox _ | ResolvedCell _ | ResolvedString -> true
+  | ResolvedManaged _ | ResolvedPointer _ | ResolvedCell _ | ResolvedString
+  | ResolvedFunction _
+  | ResolvedNamed ("cstr", []) ->
+      true
   | _ -> false
 
 let resolved_value_type = function ResolvedCell inner -> inner | ty -> ty
@@ -614,8 +623,9 @@ let rec resolved_compatible actual expected =
   | actual, expected
     when resolved_is_numeric actual && resolved_is_numeric expected ->
       true
+  | ResolvedManaged (ka, actual), ResolvedManaged (kb, expected) ->
+      ka = kb && equal_resolved_type actual expected
   | ResolvedPointer actual, ResolvedPointer expected
-  | ResolvedBox actual, ResolvedBox expected
   | ResolvedCell actual, ResolvedCell expected ->
       resolved_compatible actual expected
   | ( ResolvedArray (actual, actual_count),
@@ -640,6 +650,7 @@ let resolved_can_cast source target =
   resolved_compatible source target
   ||
   match (resolved_value_type source, target) with
+  | ResolvedFunction _, _ | _, ResolvedFunction _ -> false
   | source, target when resolved_is_numeric source && resolved_is_numeric target
     ->
       true
@@ -729,7 +740,8 @@ let rec substitute_resolved_ty subst = function
       | None -> ResolvedGenericParam name)
   | ResolvedPointer inner ->
       ResolvedPointer (substitute_resolved_ty subst inner)
-  | ResolvedBox inner -> ResolvedBox (substitute_resolved_ty subst inner)
+  | ResolvedManaged (kind, inner) ->
+      ResolvedManaged (kind, substitute_resolved_ty subst inner)
   | ResolvedCell inner -> ResolvedCell (substitute_resolved_ty subst inner)
   | ResolvedArray (inner, count) ->
       ResolvedArray (substitute_resolved_ty subst inner, count)
@@ -771,9 +783,9 @@ and resolve_core_type type_env active subst loc (ty : Core.haven_type) =
       Option.map
         (fun inner -> ResolvedPointer inner)
         (resolve_core_type type_env active subst loc inner)
-  | Core.BoxType inner ->
+  | Core.ManagedType (kind, inner) ->
       Option.map
-        (fun inner -> ResolvedBox inner)
+        (fun inner -> ResolvedManaged (kind, inner))
         (resolve_core_type type_env active subst loc inner)
   | Core.CellType inner ->
       Option.map
@@ -804,6 +816,8 @@ and resolve_core_type type_env active subst loc (ty : Core.haven_type) =
       | Some params, Some ret ->
           Some (ResolvedFunction (params, ret, fn.value.vararg))
       | _ -> None)
+  | Core.CustomType { name = { value = "cstr"; _ }; _ } ->
+      Some (ResolvedNamed ("cstr", []))
   | Core.CustomType custom ->
       resolve_named_type type_env active subst loc custom.name.value []
   | Core.TemplatedType templ -> (
@@ -816,15 +830,19 @@ and resolve_core_type type_env active subst loc (ty : Core.haven_type) =
         | None :: _ -> None
       in
       match collect args with
+      | Some [ inner ] when templ.value.outer.value = "list" ->
+          Some (ResolvedNamed ("list", [ inner ]))
       | Some args ->
           resolve_named_type type_env active subst loc templ.value.outer.value
             args
       | None -> None)
 
 let rec resolved_default_constructible type_env = function
+  | ResolvedNamed ("list", [ _ ]) | ResolvedNamed ("cstr", []) -> true
   | ResolvedInt _ | ResolvedFloat | ResolvedString | ResolvedVoid
   | ResolvedVec _ | ResolvedMatrix _ | ResolvedVecHole | ResolvedMatrixHole
-  | ResolvedPointer _ | ResolvedBox _ | ResolvedCell _ | ResolvedFunction _ ->
+  | ResolvedManaged _ | ResolvedPointer _ | ResolvedCell _ | ResolvedFunction _
+    ->
       true
   | ResolvedGenericParam _ -> false
   | ResolvedArray (inner, _) -> resolved_default_constructible type_env inner
@@ -928,16 +946,16 @@ let rec lookup_struct_fields type_env loc ty =
       | _ -> None)
   | _ -> None
 
-let rec resolved_contains_box_ownership type_env active loc ty =
+let rec resolved_contains_ownership type_env active loc ty =
   match ty with
-  | ResolvedBox _ -> true
+  | ResolvedManaged _ -> true
   | ResolvedPointer _ | ResolvedCell _ | ResolvedString | ResolvedInt _
   | ResolvedFloat | ResolvedVoid | ResolvedVec _ | ResolvedMatrix _
   | ResolvedVecHole | ResolvedMatrixHole | ResolvedFunction _
   | ResolvedGenericParam _ ->
       false
   | ResolvedArray (inner, _) ->
-      resolved_contains_box_ownership type_env active loc inner
+      resolved_contains_ownership type_env active loc inner
   | ResolvedNamed (name, _args) as resolved -> (
       if List.mem name active then false
       else
@@ -945,7 +963,7 @@ let rec resolved_contains_box_ownership type_env active loc ty =
         | Some (TypeAlias alias) -> (
             match resolve_core_type type_env [] [] loc alias with
             | Some alias_ty ->
-                resolved_contains_box_ownership type_env (name :: active) loc
+                resolved_contains_ownership type_env (name :: active) loc
                   alias_ty
             | None -> false)
         | Some (TypeStruct (decl, _)) ->
@@ -955,7 +973,7 @@ let rec resolved_contains_box_ownership type_env active loc ty =
                   resolve_core_type type_env [] [] field.loc field.value.ty
                 with
                 | Some field_ty ->
-                    resolved_contains_box_ownership type_env (name :: active)
+                    resolved_contains_ownership type_env (name :: active)
                       field.loc field_ty
                 | None -> false)
               decl.value.fields
@@ -971,7 +989,7 @@ let rec resolved_contains_box_ownership type_env active loc ty =
                             inner_ty
                         with
                         | Some variant_ty ->
-                            resolved_contains_box_ownership type_env
+                            resolved_contains_ownership type_env
                               (name :: active) variant.loc variant_ty
                         | None -> false)
                       variant.value.inner_tys)
@@ -980,7 +998,8 @@ let rec resolved_contains_box_ownership type_env active loc ty =
         | Some (TypeForward _) | None -> false)
 
 let resolved_deref_once = function
-  | ResolvedPointer inner | ResolvedBox inner | ResolvedCell inner -> Some inner
+  | ResolvedManaged ((Gc | Rc), inner) -> Some inner
+  | ResolvedPointer inner | ResolvedCell inner -> Some inner
   | _ -> None
 
 let vector_field_index field =
@@ -998,7 +1017,6 @@ let root_identifier_name (expr : Core.expression) =
     | Core.Identifier id -> Some id.value
     | Core.Index idx -> loop idx.value.target
     | Core.Field field -> loop field.value.target
-    | Core.Unbox inner -> loop inner
     | Core.Load inner -> loop inner
     | _ -> None
   in
@@ -1008,7 +1026,6 @@ let is_lvalue (expr : Core.expression) =
   let rec loop (expr : Core.expression) =
     match expr.value with
     | Core.Identifier _ | Core.Index _ | Core.Field _ -> true
-    | Core.Unbox inner -> loop inner
     | Core.Load inner -> loop inner
     | _ -> false
   in
@@ -1021,7 +1038,7 @@ let assignment_requires_mutable_root (expr : Core.expression) =
     | Core.Field field ->
         if field.value.arrow then false else loop field.value.target
     | Core.Index index -> loop index.value.target
-    | Core.Unbox _ | Core.Load _ -> false
+    | Core.Load _ -> false
     | _ -> true
   in
   loop expr

@@ -48,7 +48,12 @@ module Pipeline = struct
     let ownership : ownership_result =
       if assert_failed then
         { actions = []; index = Ownership.make_index (); diagnostics = [] }
-      else Ownership.run asserted_typed
+      else
+        let result = Ownership.run asserted_typed in
+        {
+          result with
+          diagnostics = result.diagnostics @ Analysis_memory.run asserted_typed;
+        }
     in
     let cfold =
       if assert_failed then assert_result.program

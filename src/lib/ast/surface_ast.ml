@@ -54,7 +54,7 @@ and haven_type_desc =
   | CellType of haven_type
   | FunctionType of function_type
   | PointerType of haven_type
-  | BoxType of haven_type
+  | ManagedType of memory_kind * haven_type
   | ArrayType of array_type
   | TemplatedType of templated_type
 
@@ -231,15 +231,29 @@ and expression_desc =
   | Fill of expression
   | If of if_expr
   | Match of match_expr
-  | BoxExpr of expression
-  | BoxType of haven_type
-  | Unbox of expression
+  | With of with_expr
+  | Memory of memory_expr
   | Ref of expression
   | Load of expression
   | Call of call
   | Index of index
   | Field of field
 
+and with_expr_desc = {
+  unsafe : bool;
+  leases : (expression * identifier) list;
+  body : block;
+}
+
+and with_expr = with_expr_desc node
+
+and memory_expr_desc = {
+  op : memory_operation;
+  operand : expression option;
+  ty : haven_type option;
+}
+
+and memory_expr = memory_expr_desc node
 and expression = expression_desc node
 and call_desc = { target : expression; params : expression list }
 and call = call_desc node

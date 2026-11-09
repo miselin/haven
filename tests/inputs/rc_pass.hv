@@ -1,0 +1,8 @@
+impure fn unwrap(rc i32*b) -> i32 {
+    load b
+}
+
+pub impure fn sut() -> i32 {
+    let b = rc new (as<i32>(5));
+    unwrap(b)
+}

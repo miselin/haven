@@ -564,7 +564,8 @@ let rec c_type_to_haven = function
         | Haven_token.Token.Unsigned -> 'u')
         bits
   | CFloat -> "float"
-  | CString -> "str"
+  | CString -> "cstr"
+  | CPointer CString -> "cstr[1]*"
   | CPointer inner -> Printf.sprintf "%s*" (c_type_to_haven inner)
   | CArray (inner, count) ->
       Printf.sprintf "%s[%d]" (c_type_to_haven inner) count
