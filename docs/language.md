@@ -1233,3 +1233,6 @@ bits become C `int` (signed values are sign-extended; unsigned values are
 zero-extended). Declared parameters keep their declared types. Wider integer
 arguments retain their widths, so the caller must still match the callee's
 format string or `va_arg` types.
+
+For supported C import types, native regression coverage, and representation
+limits, see [C interoperability](c-ffi.md).
