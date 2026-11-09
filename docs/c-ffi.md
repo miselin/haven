@@ -8,6 +8,9 @@ the executable.
 ## Tested building blocks
 
 - C scalar integers and `float` (32-bit), including integer typedefs.
+  Narrow integers use the target's extension convention on declarations,
+  definitions, and direct/indirect calls: Apple AArch64 and x86 SysV extend
+  at the call boundary; Linux AArch64 leaves extension to the callee.
 - Raw pointers, nested pointers, and pointer-to-pointer output parameters.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
@@ -19,7 +22,7 @@ the executable.
 The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
-and callbacks. Run it without the slower ownership/native suites:
+callbacks, and narrow scalar returns in both directions. Run it without the slower ownership/native suites:
 
 ```sh
 cd src

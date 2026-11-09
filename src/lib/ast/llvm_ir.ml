@@ -197,6 +197,36 @@ let dummy_loc = { Loc.start_pos = Lexing.dummy_pos; end_pos = Lexing.dummy_pos }
 let const_i32 t value = Llvm.const_int (i32_type t) value
 let llvm_vector_type t dimension = Llvm.vector_type (float_type t) dimension
 
+let c_abi_extends_narrow_integers triple =
+  let components = String.split_on_char '-' triple in
+  match components with
+  | arch :: _ ->
+      List.mem "apple" components
+      || List.mem arch [ "x86_64"; "i386"; "i686" ]
+         && List.mem "linux" components
+  | [] -> false
+
+(* The C ABI requires narrow integer values to arrive/return extended in
+   their argument register. Truncating an LLVM i32 to i8 is not enough:
+   without these attributes C may observe 251 instead of signed -5. Keep
+   declarations, definitions and indirect call sites in agreement. *)
+let add_integer_abi_attrs t add_attr value params ret =
+  let add index = function
+    | Analysis.ResolvedInt (signedness, bits) when bits < 32 ->
+        let name =
+          match signedness with
+          | Haven_token.Token.Signed -> "signext"
+          | Haven_token.Token.Unsigned -> "zeroext"
+        in
+        add_attr value (Llvm.create_enum_attr t.context name 0L) index
+    | _ -> ()
+  in
+  (* AAPCS64 on Linux leaves extension to the callee; Apple AArch64 and
+     x86 SysV instead require the caller to extend. *)
+  if c_abi_extends_narrow_integers (Llvm.target_triple t.llmodule) then (
+    add Llvm.AttrIndex.Return ret;
+    List.iteri (fun index ty -> add (Llvm.AttrIndex.Param index) ty) params)
+
 let llvm_matrix_flat_type t (mat : Haven_token.Token.mat_type) =
   llvm_vector_type t (mat.rows * mat.columns)
 
@@ -2384,6 +2414,8 @@ and emit_call t (expr : Core.expression) (call : Core.call) =
          else "call")
         t.builder
     in
+    if not (String.starts_with ~prefix:"llvm." (Llvm.value_name target_value))
+    then add_integer_abi_attrs t Llvm.add_call_site_attr result params ret;
     if Analysis.equal_resolved_type ret Analysis.ResolvedVoid then unit_value t
     else result
   in
@@ -3201,6 +3233,7 @@ let declare_function_symbol t (fn : Core.function_decl) =
                else Llvm.Linkage.Internal)
               fn_value;
             Llvm.set_function_call_conv Llvm.CallConv.c fn_value;
+            add_integer_abi_attrs t Llvm.add_function_attr fn_value params ret;
             (* Advisory only: body shape, not source spelling, controls the hint.
                Declaration-only imports have no body and retain their attributes. *)
             if

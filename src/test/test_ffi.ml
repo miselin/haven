@@ -54,7 +54,12 @@ let run_native ?header ~name ~source ~harness () =
           Test_rc.require_success
             (name ^ " link " ^ opt.label)
             (Test_rc.run_command_capture ~prog:"cc"
-               ~args:[ c; obj; runtime; "-o"; exe ]);
+               ~args:
+                 ([ c; obj; runtime; "-o"; exe ]
+                 @
+                 if Haven.Ast.Platform_defaults_common.is_linux_host () then
+                   [ "-no-pie" ]
+                 else []));
           Test_rc.require_success
             (name ^ " run " ^ opt.label)
             (Test_rc.run_command_capture ~prog:exe ~args:[]))
@@ -177,7 +182,73 @@ int inspect_packed(Packed *value);
           assert_true ("opaque pointer API lost: " ^ name) (List.mem name names))
         [ "inspect_bits"; "inspect_packed"; "inspect_point" ])
 
+let narrow_source =
+  {|
+pub fn narrow_i8(i32 value) -> i8 { as<i8>(value) }
+pub fn narrow_u8(i32 value) -> u8 { as<u8>(value) }
+pub fn narrow_i16(i32 value) -> i16 { as<i16>(value) }
+pub fn narrow_u16(i32 value) -> u16 { as<u16>(value) }
+pub impure fn call_narrow(Function<(i8) -> i8> callback, i8 value) -> i8 { callback(value) }
+pub impure fn echo_i8(i8 value) -> i32;
+pub impure fn echo_u8(u8 value) -> i32;
+pub impure fn sut() -> i32 {
+  let i8 negative = -5;
+  let u8 positive = 251;
+  if echo_i8(negative) != -5 { ret 1; };
+  if echo_u8(positive) != 251 { ret 2; };
+  0
+}
+|}
+
+let narrow_harness =
+  {|
+#include <stdint.h>
+extern int8_t narrow_i8(int value);
+extern uint8_t narrow_u8(int value);
+extern int16_t narrow_i16(int value);
+extern uint16_t narrow_u16(int value);
+extern int8_t call_narrow(int8_t (*callback)(int8_t), int8_t value);
+static int8_t identity(int8_t value) { return value; }
+extern int sut(void);
+int echo_i8(int8_t value) { return value; }
+int echo_u8(uint8_t value) { return value; }
+int main(void) {
+  if (narrow_i8(251) != -5) return 11;
+  if (narrow_u8(511) != 255) return 12;
+  if (narrow_i16(65531) != -5) return 13;
+  if (narrow_u16(131071) != 65535) return 14;
+  if (call_narrow(identity, -5) != -5) return 15;
+  return sut();
+}
+|}
+
 let run () =
+  List.iter
+    (fun (triple, expected) ->
+      assert_true
+        ("narrow integer ABI policy: " ^ triple)
+        (Llvm_ir.c_abi_extends_narrow_integers triple = expected))
+    [
+      ("arm64-apple-macosx26.0.0", true);
+      ("aarch64-unknown-linux-gnu", false);
+      ("x86_64-unknown-linux-gnu", true);
+      ("x86_64-apple-darwin", true);
+    ];
+  (if
+     Llvm_ir.c_abi_extends_narrow_integers
+       (Llvm_target.Target.default_triple ())
+   then
+     let ir = Test_llvm_ir.emit_ir narrow_source in
+     List.iter
+       (fun needle ->
+         assert_true ("narrow ABI IR: " ^ needle) (string_contains ir needle))
+       [
+         "define signext i8 @narrow_i8";
+         "define zeroext i8 @narrow_u8";
+         "declare i32 @echo_i8(i8 signext)";
+         "call i32 @echo_i8(i8 signext";
+       ]);
+  run_native ~name:"narrow" ~source:narrow_source ~harness:narrow_harness ();
   run_variadic ();
   run_native ~header:pointer_header ~name:"pointers" ~source:pointer_source
     ~harness:pointer_harness ();
