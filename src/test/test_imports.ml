@@ -1,6 +1,161 @@
 open Test_support
 
+let check_enum_guards () =
+  with_temp_dir "haven-enum-guards" (fun root ->
+      write_file
+        (Filename.concat root "api.h")
+        {|
+typedef enum { GoodFirst, GoodNext } Good;
+Good good_enum(Good value);
+typedef enum __attribute__((packed)) { PackedOne=1 } PackedEnum;
+enum __attribute__((aligned(16))) AlignedEnum { AlignedOne=1 };
+typedef enum { PlainOne=1 } PlainEnum;
+typedef PlainEnum AlignedAlias __attribute__((aligned(16)));
+typedef AlignedAlias AlignedAgain;
+typedef enum Truth : _Bool { FalseValue=0, TrueValue=1 } Truth;
+typedef enum Huge : unsigned __int128 { HugeOne=((unsigned __int128)1 << 100) } Huge;
+enum Open;
+int bad_packed(PackedEnum value);
+int bad_aligned(enum AlignedEnum value);
+int bad_alias(AlignedAgain value);
+int bad_truth(Truth value);
+int bad_huge(Huge value);
+int bad_open(enum Open value);
+typedef struct { AlignedAgain value; int tail; } BadRecord;
+BadRecord *inspect_record(void);
+int inspect_packed(PackedEnum *value);
+int inspect_open(enum Open *value);
+Huge *inspect_huge(void);
+enum Later;
+typedef enum Later LaterAlias;
+enum Later { LaterFirst=3, LaterNext };
+LaterAlias good_later(LaterAlias value);
+enum Shadow { ShadowOne=1 };
+int bad_shadow(enum Shadow value);
+enum MacroEnum { Visible=1, Masked=2 };
+enum Clash { ClashWide=0x100000003ULL };
+typedef int Clash;
+enum Clash bad_clash(void);
+Clash bad_clash_alias(void);
+enum Clash *inspect_clash(void);
+enum Shared { SharedOne=1 };
+typedef enum Shared Shared __attribute__((aligned(16)));
+enum Shared bad_shared(void);
+typedef struct { Shared value; int tail; } SharedRecord;
+SharedRecord *inspect_shared(void);
+typedef enum { ModeOne=1 } ModeBase;
+typedef ModeBase ModeAlias __attribute__((mode(HI)));
+typedef ModeAlias ModeAgain;
+int bad_mode(ModeAgain value);
+ModeAgain *inspect_mode(void);
+#define Shadow 42
+#define Masked 7
+#define __haven_enum_type_0 999
+#define __haven_enum_value_0_0 999
+|};
+      let path = Filename.concat root "sut.hv" in
+      write_file path "cimport \"api.h\";";
+      let pipeline = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_no_diagnostics "enum guard typing" pipeline.typing.diagnostics;
+      let decls = pipeline.core.program.value.decls in
+      let functions =
+        List.filter_map
+          (fun (decl : Core.top_decl) ->
+            match decl.value with
+            | Core.FDecl fn -> Some fn.value.name.value
+            | _ -> None)
+          decls
+      in
+      List.iter
+        (fun name ->
+          assert_true
+            ("unsafe enum API imported: " ^ name)
+            (not (List.mem name functions)))
+        [
+          "bad_packed";
+          "bad_aligned";
+          "bad_alias";
+          "bad_truth";
+          "bad_huge";
+          "bad_open";
+          "bad_shadow";
+          "bad_clash";
+          "bad_clash_alias";
+          "bad_shared";
+          "bad_mode";
+        ];
+      List.iter
+        (fun name ->
+          assert_true
+            ("safe enum API omitted: " ^ name)
+            (List.mem name functions))
+        [
+          "good_enum";
+          "good_later";
+          "inspect_record";
+          "inspect_packed";
+          "inspect_open";
+          "inspect_huge";
+          "inspect_clash";
+          "inspect_shared";
+          "inspect_mode";
+        ];
+      List.iter
+        (fun name ->
+          assert_true
+            ("unsupported enum field record must remain opaque: " ^ name)
+            (List.exists
+               (fun (decl : Core.top_decl) ->
+                 match decl.value with
+                 | Core.TDecl ty ->
+                     ty.value.name.value = name
+                     && ty.value.data = Core.TypeDeclForward
+                 | _ -> false)
+               decls))
+        [ "BadRecord"; "SharedRecord" ];
+      let masked =
+        List.find_map
+          (fun (decl : Core.top_decl) ->
+            match decl.value with
+            | Core.VDecl var when var.value.name.value = "Masked" ->
+                var.value.init_expr
+            | _ -> None)
+          decls
+      in
+      assert_true "macro-masked enumerator must use the active macro value"
+        (match masked with
+        | Some { value = Core.Literal { value = Core.Integer 7; _ }; _ } -> true
+        | _ -> false);
+      write_file path
+        "cimport \"api.h\"; pub impure fn rejected() -> i32 { \
+         bad_clash_alias() }";
+      let rejected = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_diagnostic_category "unproven enum API category" Analysis.TypeCheck
+        rejected.typing.diagnostics;
+      assert_any_diagnostic_message_contains "unproven enum API wording"
+        "unknown identifier bad_clash_alias" rejected.typing.diagnostics);
+  List.iter
+    (fun (header, message) ->
+      with_temp_dir "haven-enum-overflow" (fun root ->
+          write_file (Filename.concat root "api.h") header;
+          let path = Filename.concat root "sut.hv" in
+          write_file path "cimport \"api.h\";";
+          let expanded =
+            Haven.Ast.Imports.expand_cst (Haven.Parser.parse_file path)
+          in
+          assert_diagnostic_category "enum overflow category" Analysis.Import
+            expanded.diagnostics;
+          assert_any_diagnostic_message_contains "enum overflow wording" message
+            expanded.diagnostics))
+    [
+      ( "enum Overflow { Last=0xffffffffffffffffULL, Next };",
+        "incremented enumerator value" );
+      ( "enum Mixed { Negative=-1, Maximum=0xffffffffffffffffULL };",
+        "enumeration values exceed range" );
+    ]
+
 let run () =
+  check_enum_guards ();
   with_temp_dir "haven-import" (fun root ->
       let lib_dir = Filename.concat root "lib" in
       let nested_dir = Filename.concat root "nested" in

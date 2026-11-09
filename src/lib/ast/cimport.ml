@@ -688,27 +688,36 @@ let render_decl = function
   | CConstDecl { name; ty; value } ->
       Printf.sprintf "pub data %s %s = %s;" (c_type_to_haven ty) name value
 
-let parse_constant_value json =
-  let rec loop node =
-    match yojson_string_opt "value" node with
-    | Some value -> Some value
-    | None ->
-        let rec inner = function
-          | [] -> None
-          | child :: rest -> (
-              match loop child with
-              | Some value -> Some value
-              | None -> inner rest)
-        in
-        inner (yojson_list "inner" node)
-  in
-  loop json
+let integer_value_source ty value =
+  let magnitude = remove_prefix "-" value in
+  match int_of_string_opt magnitude with
+  | Some _ -> Some value
+  | None ->
+      (* Haven literal payloads are OCaml ints. Build wider C constants out of
+         two representable halves instead of overflowing the generated parser. *)
+      let encoded =
+        if starts_with ~prefix:"-" value then value else "0u" ^ value
+      in
+      Option.map
+        (fun bits ->
+          Printf.sprintf "as<%s>((as<u64>(%Ld) << 32) | as<u64>(%Ld))"
+            (c_type_to_haven ty)
+            (Int64.shift_right_logical bits 32)
+            (Int64.logand bits 0xffffffffL))
+        (Int64.of_string_opt encoded)
+
+let rec constant_expression node =
+  if node_kind node = "ConstantExpr" then Some node
+  else
+    match yojson_list "inner" node with
+    | [ child ] -> constant_expression child
+    | _ -> None
 
 let has_layout_attributes json =
   List.exists
     (fun child ->
       List.mem (node_kind child)
-        [ "PackedAttr"; "AlignedAttr"; "MaxFieldAlignmentAttr" ])
+        [ "PackedAttr"; "AlignedAttr"; "MaxFieldAlignmentAttr"; "ModeAttr" ])
     (yojson_list "inner" json)
 
 let field_decls target_info fields =
@@ -750,25 +759,10 @@ let make_struct_decl target_info ~name json qual =
     | Some rendered_fields -> Some (CTypeStruct (name, rendered_fields))
     | None -> Some (CTypeForward name)
 
-let enum_decls target_info name json =
-  let underlying = CInt (Haven_token.Token.Signed, target_info.int_bits) in
-  let constants =
-    yojson_list "inner" json
-    |> List.filter (fun child ->
-        String.equal (node_kind child) "EnumConstantDecl")
-    |> List.filter_map (fun constant ->
-        let constant_name = node_name constant in
-        if
-          should_skip_exported_name constant_name
-          || not (is_valid_identifier constant_name)
-        then None
-        else
-          match parse_constant_value constant with
-          | Some value ->
-              Some (CConstDecl { name = constant_name; ty = underlying; value })
-          | None -> None)
-  in
-  CTypeAlias (name, underlying) :: constants
+let enum_decls enum_infos name json =
+  match Hashtbl.find_opt enum_infos (node_id json) with
+  | Some (underlying, constants) -> CTypeAlias (name, underlying) :: constants
+  | None -> [ CTypeForward name ]
 
 let typedef_owned_tag json =
   let rec find_owned_tag = function
@@ -780,10 +774,39 @@ let typedef_owned_tag json =
   in
   find_owned_tag (yojson_list "inner" json)
 
-let decls_of_node target_info node_by_id json =
+let rec enum_reference node_by_id node =
+  match node_kind node with
+  | "EnumType" ->
+      Option.map (fun tag -> (tag, false)) (yojson_member_opt "decl" node)
+  | "TypedefDecl" | "TypedefType" | "ElaboratedType" | "AttributedType"
+  | "ParenType" ->
+      let modified =
+        has_layout_attributes node
+        || Option.fold ~none:false
+             ~some:(fun decl ->
+               Option.fold ~none:false ~some:has_layout_attributes
+                 (Hashtbl.find_opt node_by_id (node_id decl)))
+             (yojson_member_opt "decl" node)
+      in
+      let children =
+        yojson_list "inner" node
+        |> List.filter (fun child -> ends_with ~suffix:"Type" (node_kind child))
+      in
+      Option.map
+        (fun (tag, inner_modified) ->
+          (tag, modified || inner_modified || List.length children <> 1))
+        (List.find_map (enum_reference node_by_id) children)
+  | _ -> None
+
+let decls_of_node target_info node_by_id enum_infos blocked_enums json =
   let kind = node_kind json in
   let name = node_name json in
   if yojson_bool "isImplicit" json then []
+  else if
+    is_valid_identifier name
+    && List.mem name blocked_enums
+    && List.mem kind [ "EnumDecl"; "TypedefDecl" ]
+  then [ CTypeForward name ]
   else
     match kind with
     | "FunctionDecl" -> (
@@ -847,6 +870,8 @@ let decls_of_node target_info node_by_id json =
     | "TypedefDecl" -> (
         if String.equal name "" || not (is_valid_identifier name) then []
         else if has_layout_attributes json then [ CTypeForward name ]
+        else if enum_reference node_by_id json <> None then
+          enum_decls enum_infos name json
         else
           match typedef_owned_tag json with
           | Some tag -> (
@@ -862,7 +887,7 @@ let decls_of_node target_info node_by_id json =
                   match make_struct_decl target_info ~name tag typedef_qual with
                   | Some decl -> [ decl ]
                   | None -> [])
-              | "EnumDecl" -> enum_decls target_info name tag
+              | "EnumDecl" -> enum_decls enum_infos name tag
               | _ -> [])
           | None -> (
               let typedef_qual = Option.value ~default:"" (qual_type json) in
@@ -884,7 +909,7 @@ let decls_of_node target_info node_by_id json =
           | None -> [])
     | "EnumDecl" ->
         if String.equal name "" || not (is_valid_identifier name) then []
-        else enum_decls target_info name json
+        else enum_decls enum_infos name json
     | _ -> []
 
 let render_source decls =
@@ -918,8 +943,9 @@ let prune_unsupported_function_abis ~allow_pair32 decls =
       (function CTypeStruct (name, fields) -> Some (name, fields) | _ -> None)
       decls
   in
-  (* Field aliases may hide enum widths, alignment or vector attributes that
-     this importer does not yet model. Only direct C integer fields prove
+  (* Field aliases may hide alignment or vector attributes that this importer
+     does not yet model. Verified enum storage alone does not prove an
+     aggregate ABI. Only direct C integer fields prove
      this first aggregate class; record-name aliases remain supported. *)
   let integer_width = function CInt (_, bits) -> Some bits | _ -> None in
   let rec abi_value seen = function
@@ -986,6 +1012,221 @@ let include_args ?sysroot search_dirs current_file =
   | Some path -> "-isysroot" :: path :: include_dirs
   | None -> include_dirs
 
+(* Enumerator types do not prove enum storage: small positive enums may be
+   unsigned even though their constants have type int. C compatible types have
+   the same representation and calling convention; additionally verify layout
+   and exclude explicitly modified layouts rather than reconstructing them. *)
+let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
+    ~wrapper =
+  let constants node =
+    yojson_list "inner" node
+    |> List.filter (fun child -> node_kind child = "EnumConstantDecl")
+  in
+  let definitions = Hashtbl.create 16 in
+  List.iter
+    (fun node ->
+      if
+        node_kind node = "EnumDecl"
+        && node_name node <> ""
+        && constants node <> []
+      then Hashtbl.replace definitions (node_name node) node)
+    nodes;
+  let definition node =
+    let node =
+      Option.value ~default:node (Hashtbl.find_opt node_by_id (node_id node))
+    in
+    Option.value ~default:node (Hashtbl.find_opt definitions (node_name node))
+  in
+  let rec modified_layout node =
+    has_layout_attributes node
+    || Option.fold ~none:false
+         ~some:(fun id ->
+           Option.fold ~none:false ~some:modified_layout
+             (Hashtbl.find_opt node_by_id id))
+         (yojson_string_opt "previousDecl" node)
+  in
+  let candidates =
+    List.filter_map
+      (fun node ->
+        let name = node_name node in
+        if (not (is_valid_identifier name)) || has_layout_attributes node then
+          None
+        else
+          let tag =
+            match node_kind node with
+            | "EnumDecl" -> Some node
+            | "TypedefDecl" ->
+                Option.bind (enum_reference node_by_id node)
+                  (fun (tag, modified) -> if modified then None else Some tag)
+            | _ -> None
+          in
+          Option.bind tag (fun tag ->
+              let tag = definition tag in
+              if constants tag = [] || modified_layout tag then None
+              else
+                Some
+                  ( node,
+                    tag,
+                    if node_kind node = "EnumDecl" then "enum " ^ name else name
+                  )))
+      nodes
+  in
+  let integer_types =
+    [
+      "char";
+      "signed char";
+      "unsigned char";
+      "short";
+      "unsigned short";
+      "int";
+      "unsigned int";
+      "long";
+      "unsigned long";
+      "long long";
+      "unsigned long long";
+    ]
+  in
+  let probes =
+    List.mapi
+      (fun index (node, tag, spelling) ->
+        let type_probe = Printf.sprintf "__haven_enum_type_%d" index in
+        let branches =
+          List.mapi
+            (fun code ty ->
+              Printf.sprintf
+                "%s: ((sizeof(%s) == sizeof(%s) && _Alignof(%s) == \
+                 _Alignof(%s)) ? %d : 0)"
+                ty spelling ty spelling ty (code + 1))
+            integer_types
+          |> String.concat ", "
+        in
+        let values =
+          constants tag
+          |> List.filter (fun constant ->
+              let name = node_name constant in
+              is_valid_identifier name && not (should_skip_exported_name name))
+          |> List.mapi (fun n constant ->
+              let probe = Printf.sprintf "__haven_enum_value_%d_%d" index n in
+              ( constant,
+                probe,
+                Printf.sprintf
+                  "#ifndef %s\n\
+                   #undef %s\n\
+                   enum { %s = __builtin_choose_expr(%s != 0, (%s), 0) };\n\
+                   #endif\n"
+                  (node_name constant) probe probe type_probe
+                  (node_name constant) ))
+        in
+        let source =
+          Printf.sprintf
+            "#ifndef %s\n\
+             #undef %s\n\
+             enum { %s = _Generic((%s)0, %s, default: 0) };\n\
+             %s#endif\n"
+            (node_name node) type_probe type_probe spelling branches
+            (String.concat "" (List.map (fun (_, _, source) -> source) values))
+        in
+        (node, tag, type_probe, values, source))
+      candidates
+  in
+  let infos = Hashtbl.create 16 in
+  if probes <> [] then (
+    write_file wrapper
+      (include_source
+      ^ String.concat "\n"
+          (List.map (fun (_, _, _, _, source) -> source) probes));
+    let result =
+      run_command_capture ~prog:"clang"
+        ~args:
+          ([
+             "-Xclang";
+             "-ast-dump=json";
+             "-fsyntax-only";
+             "-Werror=enum-too-large";
+             "-Wsystem-headers";
+             "-x";
+             "c";
+           ]
+          @ include_flags @ [ wrapper ])
+        ()
+    in
+    (match result.status with
+    | Unix.WEXITED 0 ->
+        let evaluated = Hashtbl.create 32 in
+        yojson_list "inner" (Yojson.from_string result.stdout)
+        |> List.filter (fun node -> node_kind node = "EnumDecl")
+        |> List.concat_map constants
+        |> List.iter (fun node ->
+            Option.iter
+              (fun expr -> Hashtbl.replace evaluated (node_name node) expr)
+              (constant_expression node));
+        List.iter
+          (fun (node, tag, type_probe, values, _) ->
+            let underlying =
+              Option.bind (Hashtbl.find_opt evaluated type_probe) (fun expr ->
+                  Option.bind (yojson_string_opt "value" expr) (fun code ->
+                      Option.bind (int_of_string_opt code) (fun code ->
+                          Option.bind
+                            (if code <= 0 then None
+                             else List.nth_opt integer_types (code - 1))
+                            (fun ty ->
+                              match parse_c_type target_info ty with
+                              | CInt (_, (8 | 16 | 32 | 64)) as ty -> Some ty
+                              | _ -> None))))
+            in
+            Option.iter
+              (fun underlying ->
+                let decls =
+                  List.filter_map
+                    (fun (constant, probe, _) ->
+                      Option.bind (Hashtbl.find_opt evaluated probe)
+                        (fun expr ->
+                          let ty =
+                            match
+                              Option.map (parse_c_type target_info)
+                                (qual_type expr)
+                            with
+                            | Some (CInt (_, (8 | 16 | 32 | 64)) as ty) -> ty
+                            | _ -> underlying
+                          in
+                          Option.bind (yojson_string_opt "value" expr)
+                            (fun value ->
+                              Option.map
+                                (fun value ->
+                                  CConstDecl
+                                    { name = node_name constant; ty; value })
+                                (integer_value_source ty value))))
+                    values
+                in
+                Hashtbl.replace infos (node_id node) (underlying, decls);
+                Hashtbl.replace infos (node_id tag) (underlying, decls))
+              underlying)
+          probes
+    | Unix.WEXITED _ | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
+        failwith
+          ("clang failed while verifying C enum representation\n"
+         ^ result.stderr));
+    write_file wrapper include_source);
+  (* C tag and typedef namespaces collapse to one Haven type name. A conflicting
+     typedef must not overwrite a proven tag representation (or vice versa). *)
+  let blocked_enums =
+    List.filter_map
+      (fun node ->
+        let name = node_name node in
+        if node_kind node <> "TypedefDecl" then None
+        else
+          Option.bind (Hashtbl.find_opt definitions name) (fun tag ->
+              match
+                ( Hashtbl.find_opt infos (node_id node),
+                  Hashtbl.find_opt infos (node_id tag) )
+              with
+              | Some (left, _), Some (right, _) when left = right -> None
+              | _ -> Some name))
+      nodes
+    |> List.sort_uniq String.compare
+  in
+  (infos, blocked_enums)
+
 (* Admit only numeric expressions and references to other object-like numeric
    macros. Casts, function calls, strings and context-dependent builtins are
    deliberately excluded; Clang still checks and evaluates every candidate. *)
@@ -1032,24 +1273,6 @@ let integer_macro_names definitions =
   |> List.filter (valid_macro [])
   |> List.sort String.compare
 
-let macro_integer_value ty value =
-  let magnitude = remove_prefix "-" value in
-  match int_of_string_opt magnitude with
-  | Some _ -> Some value
-  | None ->
-      (* Haven literal payloads are OCaml ints. Build wider C constants out of
-         two representable halves instead of overflowing the generated parser. *)
-      let encoded =
-        if starts_with ~prefix:"-" value then value else "0u" ^ value
-      in
-      Option.map
-        (fun bits ->
-          Printf.sprintf "as<%s>((as<u64>(%Ld) << 32) | as<u64>(%Ld))"
-            (c_type_to_haven ty)
-            (Int64.shift_right_logical bits 32)
-            (Int64.logand bits 0xffffffffL))
-        (Int64.of_string_opt encoded)
-
 let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
     ~decls =
   let result =
@@ -1080,13 +1303,6 @@ let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
             && not (List.mem name declared_names))
       in
       let prefix = "__haven_cimport_macro_" in
-      let rec constant_expression node =
-        if node_kind node = "ConstantExpr" then Some node
-        else
-          match yojson_list "inner" node with
-          | [ child ] -> constant_expression child
-          | _ -> None
-      in
       let decode names ast =
         yojson_list "inner" ast
         |> List.filter (fun node -> node_kind node = "EnumDecl")
@@ -1104,7 +1320,7 @@ let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
                       | CInt (_, bits) as ty when bits <= 64 ->
                           Option.map
                             (fun value -> CConstDecl { name; ty; value })
-                            (macro_integer_value ty value)
+                            (integer_value_source ty value)
                       | _ -> None)
                   | _ -> None))
       in
@@ -1172,7 +1388,15 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
       write_file wrapper
         (Printf.sprintf "#include \"%s\"\n" (escape_string header));
       let command =
-        [ "-Xclang"; "-ast-dump=json"; "-fsyntax-only"; "-x"; "c" ]
+        [
+          "-Xclang";
+          "-ast-dump=json";
+          "-fsyntax-only";
+          "-Werror=enum-too-large";
+          "-Wsystem-headers";
+          "-x";
+          "c";
+        ]
         @ include_args ?sysroot search_dirs current_file
         @ [ wrapper ]
       in
@@ -1194,6 +1418,14 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                     if not (String.equal id "") then
                       Hashtbl.replace node_by_id id node)
                   nodes;
+                let enum_infos, blocked_enums =
+                  enum_infos target_info ~nodes ~node_by_id
+                    ~include_flags:
+                      (include_args ?sysroot search_dirs current_file)
+                    ~include_source:
+                      (Printf.sprintf "#include \"%s\"\n" (escape_string header))
+                    ~wrapper
+                in
                 let table : (string, int * c_decl) Hashtbl.t =
                   Hashtbl.create 64
                 in
@@ -1214,7 +1446,8 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                           | CConstDecl { name; _ } -> "const:" ^ name
                         in
                         remember key index decl)
-                      (decls_of_node target_info node_by_id node));
+                      (decls_of_node target_info node_by_id enum_infos
+                         blocked_enums node));
                 let decls =
                   Hashtbl.to_seq_values table
                   |> List.of_seq

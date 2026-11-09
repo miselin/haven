@@ -36,7 +36,7 @@ int check_args(int marker, ...) {
 int main(void) { return sut(); }
 |}
 
-let run_native ?header ~name ~source ~harness () =
+let run_native ?header ?(compiler = "cc") ~name ~source ~harness () =
   with_temp_dir ("haven-ffi-" ^ name) (fun temp ->
       let hv = Filename.concat temp "sut.hv" in
       let c = Filename.concat temp "harness.c" in
@@ -53,7 +53,7 @@ let run_native ?header ~name ~source ~harness () =
             opt.opt_level;
           Test_rc.require_success
             (name ^ " link " ^ opt.label)
-            (Test_rc.run_command_capture ~prog:"cc"
+            (Test_rc.run_command_capture ~prog:compiler
                ~args:
                  ([ c; obj; runtime; "-o"; exe ]
                  @
@@ -267,6 +267,156 @@ int check_sample(Sample *sample) {
   return 0;
 }
 int main(void) { return sut(); }
+|}
+
+let enum_header =
+  {|
+typedef enum { SmallZero, SmallOne, SmallExplicit = 7, SmallNext } Small;
+typedef enum {
+  WideBase = 0xffffffffU, WideNext, WideMax = 0xffffffffffffffffULL
+} Wide;
+typedef Wide WideAlias;
+typedef enum SignedWide {
+  SignedMinimum = (-9223372036854775807LL - 1), SignedNext,
+  SignedPositive = 0x100000001LL
+} SignedWide;
+typedef enum SignedByte : signed char { ByteNegative = -117 } SignedByte;
+typedef enum UnsignedByte : unsigned char { BytePositive = 251 } UnsignedByte;
+typedef enum SignedShort : short { ShortNegative = -31001 } SignedShort;
+typedef enum UnsignedShort : unsigned short { ShortPositive = 65001 } UnsignedShort;
+typedef WideAlias (*WideCallback)(WideAlias);
+typedef SignedWide (*SignedCallback)(SignedWide);
+WideAlias enum_wide(WideAlias value);
+SignedWide enum_signed(SignedWide value);
+SignedByte enum_signed_byte(SignedByte value);
+UnsignedByte enum_unsigned_byte(UnsignedByte value);
+SignedShort enum_signed_short(SignedShort value);
+UnsignedShort enum_unsigned_short(UnsignedShort value);
+WideAlias apply_wide(WideCallback callback, WideAlias value);
+SignedWide apply_signed(SignedCallback callback, SignedWide value);
+typedef struct {
+  unsigned char tag;
+  WideAlias wide;
+  SignedWide signed_value;
+  Small small;
+  UnsignedByte byte;
+  SignedShort tail;
+} EnumRecord;
+EnumRecord *make_enum_record(void);
+int check_enum_record(EnumRecord *record, unsigned long long haven_size);
+void release_enum_record(EnumRecord *record);
+|}
+
+let enum_source =
+  {|
+cimport "api.h";
+pub fn haven_wide(WideAlias value) -> WideAlias {
+  if value == WideMax { WideNext } else { value }
+}
+pub fn haven_signed(SignedWide value) -> SignedWide {
+  if value == SignedMinimum { SignedPositive } else { value }
+}
+pub fn haven_signed_byte(SignedByte value) -> SignedByte { value }
+pub fn haven_unsigned_byte(UnsignedByte value) -> UnsignedByte { value }
+pub fn haven_signed_short(SignedShort value) -> SignedShort { value }
+pub fn haven_unsigned_short(UnsignedShort value) -> UnsignedShort { value }
+pub impure fn relay_wide(WideCallback callback, WideAlias value) -> WideAlias {
+  callback(value)
+}
+pub impure fn relay_signed(SignedCallback callback, SignedWide value) -> SignedWide {
+  callback(value)
+}
+pub impure fn sut() -> i32 {
+  if SmallZero != 0 || SmallOne != 1 || SmallNext != 8 { ret 1; };
+  if WideBase != 4294967295 || WideNext != 4294967296 ||
+      WideMax != as<u64>(-1) { ret 2; };
+  let i64 minimum = as<i64>(as<u64>(1) << 63);
+  if SignedMinimum != minimum || SignedNext != minimum + 1 ||
+      SignedPositive != 4294967297 { ret 3; };
+  if enum_wide(WideMax) != WideMax || enum_wide(WideNext) != WideNext { ret 4; };
+  if enum_signed(SignedMinimum) != SignedMinimum ||
+      enum_signed(SignedPositive) != SignedPositive { ret 5; };
+  if enum_signed_byte(ByteNegative) != -117 ||
+      enum_unsigned_byte(BytePositive) != 251 ||
+      enum_signed_short(ShortNegative) != -31001 ||
+      enum_unsigned_short(ShortPositive) != 65001 { ret 6; };
+  if apply_wide(haven_wide, WideMax) != WideNext ||
+      apply_signed(haven_signed, SignedMinimum) != SignedPositive { ret 7; };
+  let record = make_enum_record();
+  if record == nil { ret 8; };
+  defer release_enum_record(record);
+  if record->tag != 251 || record->wide != WideMax ||
+      record->signed_value != SignedMinimum || record->small != as<Small>(SmallNext) ||
+      record->byte != BytePositive || record->tail != ShortNegative { ret 9; };
+  record->tag = 17;
+  record->wide = WideNext;
+  record->signed_value = SignedPositive;
+  record->small = SmallOne;
+  record->byte = 7;
+  record->tail = -7;
+  if check_enum_record(record, size<EnumRecord>) != 0 { ret 10; };
+  0
+}
+|}
+
+let enum_harness =
+  {|
+#include "api.h"
+#include <stdlib.h>
+extern int sut(void);
+extern WideAlias haven_wide(WideAlias);
+extern SignedWide haven_signed(SignedWide);
+extern SignedByte haven_signed_byte(SignedByte);
+extern UnsignedByte haven_unsigned_byte(UnsignedByte);
+extern SignedShort haven_signed_short(SignedShort);
+extern UnsignedShort haven_unsigned_short(UnsignedShort);
+extern WideAlias relay_wide(WideCallback, WideAlias);
+extern SignedWide relay_signed(SignedCallback, SignedWide);
+static int live_records;
+WideAlias enum_wide(WideAlias value) { return value; }
+SignedWide enum_signed(SignedWide value) { return value; }
+SignedByte enum_signed_byte(SignedByte value) { return value; }
+UnsignedByte enum_unsigned_byte(UnsignedByte value) { return value; }
+SignedShort enum_signed_short(SignedShort value) { return value; }
+UnsignedShort enum_unsigned_short(UnsignedShort value) { return value; }
+WideAlias apply_wide(WideCallback callback, WideAlias value) { return callback(value); }
+SignedWide apply_signed(SignedCallback callback, SignedWide value) { return callback(value); }
+static WideAlias c_wide(WideAlias value) {
+  return value == WideMax ? WideNext : WideBase;
+}
+static SignedWide c_signed(SignedWide value) {
+  return value == SignedMinimum ? SignedNext : SignedPositive;
+}
+EnumRecord *make_enum_record(void) {
+  EnumRecord *record = calloc(1, sizeof(*record));
+  if (record) {
+    ++live_records;
+    record->tag = 251; record->wide = WideMax;
+    record->signed_value = SignedMinimum; record->small = SmallNext;
+    record->byte = BytePositive; record->tail = ShortNegative;
+  }
+  return record;
+}
+int check_enum_record(EnumRecord *record, unsigned long long haven_size) {
+  return haven_size != sizeof(*record) || record->tag != 17 ||
+    record->wide != WideNext || record->signed_value != SignedPositive ||
+    record->small != SmallOne || record->byte != 7 || record->tail != -7;
+}
+void release_enum_record(EnumRecord *record) {
+  if (record) { --live_records; free(record); }
+}
+int main(void) {
+  if (haven_wide(WideMax) != WideNext ||
+      haven_signed(SignedMinimum) != SignedPositive) return 20;
+  if (relay_wide(c_wide, WideMax) != WideNext ||
+      relay_signed(c_signed, SignedMinimum) != SignedNext) return 21;
+  if (haven_signed_byte(ByteNegative) != -117 ||
+      haven_unsigned_byte(BytePositive) != 251 ||
+      haven_signed_short(ShortNegative) != -31001 ||
+      haven_unsigned_short(ShortPositive) != 65001) return 22;
+  int result = sut();
+  return live_records ? 23 : result;
+}
 |}
 
 let unsupported_layouts () =
@@ -590,4 +740,6 @@ pub fn narrow(f64 x) -> float { as<float>(x) }
   run_macros ();
   run_native ~header:pointer_header ~name:"pointers" ~source:pointer_source
     ~harness:pointer_harness ();
+  run_native ~compiler:"clang" ~header:enum_header ~name:"enums"
+    ~source:enum_source ~harness:enum_harness ();
   unsupported_layouts ()

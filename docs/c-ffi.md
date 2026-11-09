@@ -15,6 +15,9 @@ the executable.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
+- Complete C enums whose backing integer and ordinary layout Clang can verify,
+  including narrow fixed-base enums, signed/unsigned 64-bit values, aliases,
+  and implicit enumerators.
 - Object-like integer constant macros, including literals, macro references,
   and integer expressions. Clang determines their values and target integer
   types, preserving signedness and values through 64 bits. Expressions needing
@@ -59,10 +62,23 @@ varies by target; declarations using it are omitted rather than guessed.
 Use an explicit C wrapper converting to/from `double` when that precision is
 adequate.
 
-C enum imports currently assume signed C `int`; their storage and constants
-are not generally verified. Wide enums can truncate, and enum fields can
-produce incorrect record layouts. Use C wrappers exposing explicit integer
-types for enum-bearing APIs until enum representation is implemented.
+C enums import as aliases of their compatible native 8-, 16-, 32-, or 64-bit
+integer type after Clang verifies matching size and alignment. This applies to
+scalar calls, callbacks, and fields in ordinary pointer-accessed records.
+Enumerator constants retain their C integer types; a small positive enum may
+have unsigned storage while its constants are signed `int`. Cast a constant
+to the imported enum type when Haven's binary signedness rules require it.
+
+Packed, specially aligned, mode-modified, incomplete, Boolean-backed, and
+unsupported-width enums remain opaque. Conflicting C tag/typedef names also
+remain opaque. Their pointer APIs can be imported, while scalar APIs
+and dependent record layouts are omitted. Clang enum-overflow diagnostics are
+import errors rather than guessed or wrapped values. Use C wrappers exposing
+explicit integer types for these cases.
+
+Rebuild objects exposing C enum types: earlier compilers assumed signed C
+`int`, which can have a different physical ABI and record layout. Enum fields
+remain excluded from the Pair32 aggregate-by-value class below.
 
 Unions, bitfields, flexible-array members, and explicitly packed/aligned
 records cannot be represented as ordinary Haven structs. They remain opaque:
