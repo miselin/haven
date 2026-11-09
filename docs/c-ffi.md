@@ -25,6 +25,16 @@ the executable.
   leaves an existing `f64` unchanged. Explicit C `double` parameters and
   returns use Haven `f64`.
 
+Pointer arguments and assignments require exact pointee types, including
+integer width and signedness. Callback arguments, assignments, and casts
+require the complete signature to match: parameter and return types, arity,
+and variadic status. Scalar numeric conversions do not adapt pointer contents
+or callback signatures. Use an adapter function with the required signature
+and explicit scalar conversions inside it. Explicit raw-pointer casts remain
+available; casts between incompatible function signatures are rejected.
+Annotate storage passed by reference: use `let mut i32 count = 0;` for a C
+`int*` parameter. An inferred integer binding may have a different width.
+
 The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
@@ -48,6 +58,11 @@ record fields. `long double` remains unsupported because its representation
 varies by target; declarations using it are omitted rather than guessed.
 Use an explicit C wrapper converting to/from `double` when that precision is
 adequate.
+
+C enum imports currently assume signed C `int`; their storage and constants
+are not generally verified. Wide enums can truncate, and enum fields can
+produce incorrect record layouts. Use C wrappers exposing explicit integer
+types for enum-bearing APIs until enum representation is implemented.
 
 Unions, bitfields, flexible-array members, and explicitly packed/aligned
 records cannot be represented as ordinary Haven structs. They remain opaque:
@@ -127,3 +142,29 @@ The owned result no longer depends on SQLite's storage. A null pointer returns
 zero count produces owned empty text. Malformed or truncated UTF-8, allocation
 failure, and counts above `PTRDIFF_MAX` also return `nil`. Check SQLite's column
 type and error status when those cases need to be distinguished from SQL NULL.
+
+[`examples/ffi/sqlite_callback.hv`](../examples/ffi/sqlite_callback.hv) uses
+`sqlite3_exec` with a callback of type
+`(void*, i32, cstr[1]*, cstr[1]*) -> i32`. The callback reads C-string arrays
+as `values[i][0]`, sums numeric values, and prints text. An RC-owned context
+holds its counters; `unsafe with` exposes the raw context only during each
+synchronous call. SQLite does not retain this context after `sqlite3_exec`
+returns. Callback strings are borrowed and must not be retained after the
+callback returns.
+
+```sh
+haven examples/ffi/sqlite_callback.hv --Xl -lsqlite3 -o /tmp/haven-sqlite-callback
+/tmp/haven-sqlite-callback
+```
+
+The first execution processes both rows. The second callback returns the
+nonzero C `int` value 256 after one row, and the example checks `SQLITE_ABORT`.
+Expected output, with exit status zero:
+
+```text
+number=7 text=hello
+number=8 text=world
+completed: rows=2, total=15
+number=7 text=hello
+cancelled: rows=1, total=7
+```

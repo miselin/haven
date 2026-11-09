@@ -4,7 +4,7 @@ impure fn step(i32* order, float value) -> float = { order := load order * 10 + 
 impure fn deferred(i32* count, float value) -> float { defer { count := load count + 1; }; value + 1.0 }
 impure fn integer(i32* count) -> i32 = { count := load count + 1; 5 };
 pub impure fn sut() -> i32 {
-    let mut order = 0;
+    let mut i32 order = 0;
     let fvec3 v = fill scalar(ref order, 1, 2.0);
     let mat2x3 m = fill scalar(ref order, 2, 3.0);
     if order != 12 || v.z != 2.0 || m[1].z != 3.0 { ret 1; };
@@ -18,7 +18,7 @@ pub impure fn sut() -> i32 {
     let i32[0] empty = zero;
     let result = map each x of { order = order * 10 + 5; empty } { order = order * 10 + 6; x };
     if order != 12345 || size(result) != 0 { ret 3; };
-    let mut count = 0;
+    let mut i32 count = 0;
     let called = map each x of Vec<1.0, 2.0> { deferred(ref count, x) };
     if count != 2 || called.y != 3.0 { ret 4; };
     // An explicit user write is legal; the map's future reads still use its snapshot.

@@ -201,6 +201,8 @@ typedef int (*Transform)(int);
 int get_value(int **out);
 unsigned char *get_bytes(void);
 int apply(Transform transform, int value);
+typedef int (*Visit)(void *context, int columns, char **values, char **names);
+int visit_rows(Visit callback, void *context);
 typedef struct { unsigned char tag; int value; float fraction; } Sample;
 int check_sample(Sample *sample);
 |}
@@ -209,6 +211,21 @@ let pointer_source =
   {|
 cimport "api.h";
 fn twice(i32 x) -> i32 { x * 2 }
+fn wide(i64 x) -> i64 { x }
+fn adapter(i32 x) -> i32 { as<i32>(wide(x)) }
+type Context = struct { i32 rows; i32 total; };
+impure fn receive(void* opaque, i32 columns, cstr[1]* values, cstr[1]* names) -> i32 {
+  let mut Context* context = as<Context*>(opaque);
+  if columns != 2 || names[0][0][0] != 110 { ret 1; };
+  let cstr number = values[0][0];
+  if number == nil { ret 2; };
+  if context->rows == 0 && values[1][0] == nil { ret 3; };
+  if context->rows == 1 && values[1][0] != nil { ret 4; };
+  context->total = context->total + as<i32>(number[0]) - 48;
+  context->rows = context->rows + 1;
+  if context->rows == 2 { ret 256; };
+  0
+}
 pub impure fn sut() -> i32 {
   let mut i32* value = nil;
   if get_value(ref value) != 0 { ret 1; };
@@ -216,6 +233,12 @@ pub impure fn sut() -> i32 {
   let u8* bytes = get_bytes();
   if bytes[0] != 251 { ret 3; };
   if apply(twice, 21) != 42 { ret 4; };
+  if apply(adapter, 256) != 256 { ret 7; };
+  let context = rc new! Context;
+  unsafe with context as raw {
+    if visit_rows(receive, as<void*>(raw)) != 0 { ret 8; };
+  };
+  if context->rows != 2 || context->total != 15 { ret 9; };
   let mut Sample sample = { 251, 42, 1.25 };
   if check_sample(ref sample) != 0 { ret 5; };
   if sample.value != 73 { ret 6; };
@@ -226,10 +249,18 @@ pub impure fn sut() -> i32 {
 let pointer_harness =
   {|
 #include "api.h"
+#include <stddef.h>
 extern int sut(void);
 int get_value(int **out) { static int value = 1234; *out = &value; return 0; }
 unsigned char *get_bytes(void) { static unsigned char value[] = {251, 0}; return value; }
 int apply(Transform transform, int value) { return transform(value); }
+int visit_rows(Visit callback, void *context) {
+  char *names[] = {"number", "text"};
+  char *first[] = {"7", "present"};
+  char *second[] = {"8", NULL};
+  if (callback(context, 2, first, names) != 0) return 1;
+  return callback(context, 2, second, names) != 256;
+}
 int check_sample(Sample *sample) {
   if (sample->tag != 251 || sample->value != 42 || sample->fraction != 1.25f) return 1;
   sample->value = 73;

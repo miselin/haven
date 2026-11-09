@@ -662,15 +662,16 @@ let rec resolved_compatible actual expected =
       ka = kb && equal_resolved_type actual expected
   | ResolvedPointer actual, ResolvedPointer expected
   | ResolvedCell actual, ResolvedCell expected ->
-      resolved_compatible actual expected
+      (* A value conversion cannot change the representation of its storage. *)
+      equal_resolved_type actual expected
   | ( ResolvedArray (actual, actual_count),
       ResolvedArray (expected, expected_count) ) ->
       actual_count = expected_count && resolved_compatible actual expected
   | ( ResolvedFunction (actual_params, actual_ret, actual_vararg),
       ResolvedFunction (expected_params, expected_ret, expected_vararg) ) ->
       actual_vararg = expected_vararg
-      && equal_list resolved_compatible actual_params expected_params
-      && resolved_compatible actual_ret expected_ret
+      && equal_list equal_resolved_type actual_params expected_params
+      && equal_resolved_type actual_ret expected_ret
   | ResolvedNamed (actual_name, []), ResolvedNamed (expected_name, _)
   | ResolvedNamed (actual_name, _), ResolvedNamed (expected_name, [])
     when String.equal actual_name expected_name ->

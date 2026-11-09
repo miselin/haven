@@ -13,7 +13,7 @@ pub impure fn sut() -> i32 {
     if braced(one) != 1 || braced(two) != 1 || braced(none) != 0 { ret 1; };
     if expression(one) != 1 || expression(two) != 1 || expression(none) != 0 || expression(-two) != 1 { ret 2; };
     if float_condition(as<float>(two)) != 1 || float_condition(-2.0) != 1 || float_condition(0.0) != 0 { ret 3; };
-    let mut value = 0;
+    let mut i32 value = 0;
     if pointer_condition(ref value) != 1 || pointer_condition(nil) != 0 { ret 4; };
     if constant_true() != 1 || constant_false() != 0 { ret 5; };
     0

@@ -83,8 +83,66 @@ pub fn integer_then_widen() -> f64 { 1 << 2 }
         "integer operand" );
     ]
 
+let check_indirect_representations () =
+  let positive =
+    parse_to_core
+      {|
+type Callback = Function<(i32) -> i32>;
+fn wide(i64 x) -> i64 { x }
+fn adapter(i32 x) -> i32 { as<i32>(wide(x)) }
+pub fn callback_value() -> Callback { adapter }
+pub impure fn compatible(Callback callback, i8 small, i32* pointer) -> i64 {
+  let Callback copy = callback;
+  let Callback empty = nil;
+  let void* erased = as<void*>(pointer);
+  let i32* recovered = as<i32*>(erased);
+  copy(small) + recovered[0]
+}
+|}
+    |> Analysis.Pipeline.run_core
+  in
+  assert_no_diagnostics "exact indirect types typing"
+    positive.typing.diagnostics;
+  assert_no_diagnostics "exact indirect types semantic"
+    positive.semantic.diagnostics;
+  List.iter
+    (fun (label, source, needle) ->
+      let pipeline = parse_to_core source |> Analysis.Pipeline.run_core in
+      assert_true
+        (label ^ " category and wording")
+        (List.exists
+           (fun (d : Analysis.diagnostic) ->
+             d.category = Analysis.Semantic && string_contains d.message needle)
+           pipeline.semantic.diagnostics))
+    [
+      ( "callback parameter width",
+        "fn take(Function<(i32) -> i32> cb) -> void {} fn narrow(i8 x) -> i32 \
+         { as<i32>(x) } pub fn f() -> void { take(narrow); }",
+        "call argument type" );
+      ( "callback return width",
+        "fn take(Function<(i32) -> i32> cb) -> void {} fn wide(i32 x) -> i64 { \
+         x } pub fn f() -> void { take(wide); }",
+        "call argument type" );
+      ( "callback signedness",
+        "fn take(Function<(u8) -> i32> cb) -> void {} fn signed(i8 x) -> i32 { \
+         as<i32>(x) } pub fn f() -> void { take(signed); }",
+        "call argument type" );
+      ( "callback cast cannot adapt arguments",
+        "fn narrow(i8 x) -> i32 { as<i32>(x) } pub fn f() -> void { let cb = \
+         as<Function<(i32) -> i32> >(narrow); }",
+        "incompatible cast" );
+      ("pointer storage width", "pub fn f(i8* p) -> i32* { p }", "return");
+      ( "pointer storage signedness",
+        "pub fn f(i32* p) -> void { let u32* other = p; }",
+        "let initializer type" );
+      ( "nested pointer storage",
+        "fn take(i32** p) -> void {} pub fn f(i8** p) -> void { take(p); }",
+        "call argument type" );
+    ]
+
 let run () =
   check_f64 ();
+  check_indirect_representations ();
   let check_iteration_error label source category needle =
     let pipeline = parse_to_core source |> Analysis.Pipeline.run_core in
     let diagnostics =
