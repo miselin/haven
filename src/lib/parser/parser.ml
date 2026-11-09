@@ -81,6 +81,19 @@ let keyword_or_ident s =
   | Some kw -> kw
   | None -> Grammar.IDENT s
 
+let is_identifier s =
+  try
+    match Haven_lexer.Lexer.tokenize_str s with
+    | [ { tok = Ident name; _ }; { tok = EOF; _ } ]
+      when name = s && name <> "box" && name <> "unbox" -> (
+        match keyword_or_ident name with
+        | Grammar.IDENT _ | Grammar.RC | Grammar.GC | Grammar.WEAK
+        | Grammar.LIST ->
+            true
+        | _ -> false)
+    | _ -> false
+  with Failure _ | Invalid_argument _ -> false
+
 let store_token st tok =
   st.prev_token <- st.last_token;
   st.last_token <- Some tok;

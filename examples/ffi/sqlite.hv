@@ -1,0 +1,36 @@
+// Requires the SQLite development headers and library.
+// haven examples/ffi/sqlite.hv --Xl -lsqlite3 -o /tmp/haven-sqlite
+cimport "sqlite3.h";
+cimport "stdio.h";
+
+pub impure fn main() -> i32 {
+    let mut sqlite3* db = nil;
+    let open_status = sqlite3_open(":memory:", ref db);
+    defer sqlite3_close(db);
+    if open_status != SQLITE_OK { ret 1; };
+
+    let mut sqlite3_stmt* stmt = nil;
+    let prepare_status = sqlite3_prepare_v2(db,
+        "select ?1, ?2 union all select ?1 + 1, ?2 * 2 order by 1",
+        -1, ref stmt, nil);
+    defer sqlite3_finalize(stmt);
+    if prepare_status != SQLITE_OK { ret 2; };
+
+    if sqlite3_bind_int(stmt, 1, 7) != SQLITE_OK { ret 3; };
+    if sqlite3_bind_double(stmt, 2, 1.25) != SQLITE_OK { ret 4; };
+
+    let mut i32 expected_id = 7;
+    let mut f64 expected_value = 1.25;
+    let mut i32 status = sqlite3_step(stmt);
+    while status == SQLITE_ROW {
+        let i32 id = sqlite3_column_int(stmt, 0);
+        let f64 value = sqlite3_column_double(stmt, 1);
+        if id != expected_id || value != expected_value { ret 5; };
+        printf("id=%d, value=%.2f\n", id, value);
+        expected_id = expected_id + 1;
+        expected_value = expected_value * 2.0;
+        status = sqlite3_step(stmt);
+    };
+    if status != SQLITE_DONE || expected_id != 9 { ret 6; };
+    0
+}

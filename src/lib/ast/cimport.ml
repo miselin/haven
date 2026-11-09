@@ -22,6 +22,7 @@ type target_info = {
   pointer_bits : int;
   char_unsigned : bool;
   apple_arm64 : bool;
+  predefined_macro_names : string list;
 }
 
 type c_type =
@@ -220,69 +221,7 @@ let strip_tag_prefix text =
 let should_skip_exported_name name =
   String.equal name "" || starts_with ~prefix:"__" name
 
-let is_haven_keyword =
-  let keywords =
-    [
-      "as";
-      "box";
-      "break";
-      "cimport";
-      "continue";
-      "data";
-      "defer";
-      "else";
-      "enum";
-      "f64";
-      "fn";
-      "foreign";
-      "Function";
-      "if";
-      "impure";
-      "import";
-      "iter";
-      "let";
-      "load";
-      "match";
-      "Mat";
-      "mut";
-      "nil";
-      "zero";
-      "pub";
-      "ref";
-      "ret";
-      "size";
-      "state";
-      "struct";
-      "type";
-      "unbox";
-      "until";
-      "VAFunction";
-      "Vec";
-      "while";
-    ]
-  in
-  fun name -> List.mem name keywords
-
-let is_valid_identifier name =
-  let len = String.length name in
-  let is_start = function
-    | 'a' .. 'z' | 'A' .. 'Z' | '_' -> true
-    | _ -> false
-  in
-  let is_inner = function
-    | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true
-    | _ -> false
-  in
-  len > 0
-  && is_start name.[0]
-  && (not (is_haven_keyword name))
-  &&
-  let rec loop index =
-    if index >= len then true
-    else if is_inner name.[index] then loop (index + 1)
-    else false
-  in
-  loop 1
+let is_valid_identifier = Parser.is_identifier
 
 let add_diagnostic diagnostics_rev loc message =
   diagnostics_rev :=
@@ -301,6 +240,25 @@ let get_macro_define name lines =
         else loop rest
   in
   loop lines
+
+let macro_definitions text =
+  split_lines text
+  |> List.filter_map (fun line ->
+      if not (starts_with ~prefix:"#define " line) then None
+      else
+        let definition = remove_prefix "#define " line in
+        match String.index_opt definition ' ' with
+        | None -> None
+        | Some index ->
+            let name = String.sub definition 0 index in
+            (* Function-like definitions have '(' immediately after the name. *)
+            if not (String.for_all c_identifier_char name) then None
+            else
+              Some
+                ( name,
+                  String.sub definition (index + 1)
+                    (String.length definition - index - 1)
+                  |> trim ))
 
 let load_target_info () =
   match !target_info_cache with
@@ -333,6 +291,8 @@ let load_target_info () =
                    || Option.is_some (get_macro_define "__arm64__" lines));
               char_unsigned =
                 Option.is_some (get_macro_define "__CHAR_UNSIGNED__" lines);
+              predefined_macro_names =
+                List.map fst (macro_definitions result.stdout);
             }
           in
           target_info_cache := Some info;
@@ -827,8 +787,10 @@ let decls_of_node target_info node_by_id json =
   else
     match kind with
     | "FunctionDecl" -> (
-        if should_skip_exported_name name || not (is_valid_identifier name) then
-          []
+        if
+          should_skip_exported_name name
+          || not (name = "free" || is_valid_identifier name)
+        then []
         else
           try
             let ty_text = Option.value ~default:"" (qual_type json) in
@@ -1024,6 +986,171 @@ let include_args ?sysroot search_dirs current_file =
   | Some path -> "-isysroot" :: path :: include_dirs
   | None -> include_dirs
 
+(* Admit only numeric expressions and references to other object-like numeric
+   macros. Casts, function calls, strings and context-dependent builtins are
+   deliberately excluded; Clang still checks and evaluates every candidate. *)
+let integer_macro_names definitions =
+  let definitions = List.to_seq definitions |> Hashtbl.of_seq in
+  let checked = Hashtbl.create 64 in
+  let rec valid_macro active name =
+    if List.mem name active then false
+    else
+      match Hashtbl.find_opt checked name with
+      | Some valid -> valid
+      | None ->
+          let valid =
+            match Hashtbl.find_opt definitions name with
+            | None -> false
+            | Some text -> valid_expression (name :: active) text
+          in
+          Hashtbl.replace checked name valid;
+          valid
+  and valid_expression active text =
+    let len = String.length text in
+    let rec token_end index =
+      if index < len && c_identifier_char text.[index] then token_end (index + 1)
+      else index
+    in
+    let rec loop index =
+      if index >= len then true
+      else
+        match text.[index] with
+        | ' ' | '\t' | '\r' | '\n' | '(' | ')' | '+' | '-' | '*' | '/' | '%'
+        | '~' | '!' | '&' | '|' | '^' | '<' | '>' | '=' | '?' | ':' ->
+            loop (index + 1)
+        | '0' .. '9' -> loop (token_end index)
+        | 'a' .. 'z' | 'A' .. 'Z' | '_' ->
+            let finish = token_end index in
+            valid_macro active (String.sub text index (finish - index))
+            && loop finish
+        | _ -> false
+    in
+    len > 0 && loop 0
+  in
+  Hashtbl.to_seq_keys definitions
+  |> List.of_seq
+  |> List.filter (valid_macro [])
+  |> List.sort String.compare
+
+let macro_integer_value ty value =
+  let magnitude = remove_prefix "-" value in
+  match int_of_string_opt magnitude with
+  | Some _ -> Some value
+  | None ->
+      (* Haven literal payloads are OCaml ints. Build wider C constants out of
+         two representable halves instead of overflowing the generated parser. *)
+      let encoded =
+        if starts_with ~prefix:"-" value then value else "0u" ^ value
+      in
+      Option.map
+        (fun bits ->
+          Printf.sprintf "as<%s>((as<u64>(%Ld) << 32) | as<u64>(%Ld))"
+            (c_type_to_haven ty)
+            (Int64.shift_right_logical bits 32)
+            (Int64.logand bits 0xffffffffL))
+        (Int64.of_string_opt encoded)
+
+let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
+    ~decls =
+  let result =
+    run_command_capture ~prog:"clang"
+      ~args:([ "-dM"; "-E"; "-x"; "c" ] @ include_flags @ [ wrapper ])
+      ()
+  in
+  match result.status with
+  | Unix.WEXITED 0 ->
+      let declared_names =
+        List.concat_map
+          (function
+            | CTypeForward name | CTypeStruct (name, _) | CTypeAlias (name, _)
+              ->
+                [ name ]
+            | CFunctionDecl { name; _ }
+            | CVarDecl { name; _ }
+            | CConstDecl { name; _ } ->
+                [ name ])
+          decls
+      in
+      let names =
+        integer_macro_names (macro_definitions result.stdout)
+        |> List.filter (fun name ->
+            is_valid_identifier name
+            && (not (should_skip_exported_name name))
+            && (not (List.mem name target_info.predefined_macro_names))
+            && not (List.mem name declared_names))
+      in
+      let prefix = "__haven_cimport_macro_" in
+      let rec constant_expression node =
+        if node_kind node = "ConstantExpr" then Some node
+        else
+          match yojson_list "inner" node with
+          | [ child ] -> constant_expression child
+          | _ -> None
+      in
+      let decode names ast =
+        yojson_list "inner" ast
+        |> List.filter (fun node -> node_kind node = "EnumDecl")
+        |> List.concat_map (yojson_list "inner")
+        |> List.filter_map (fun node ->
+            let raw_name = node_name node in
+            let name = remove_prefix prefix raw_name in
+            if not (starts_with ~prefix raw_name && List.mem name names) then
+              None
+            else
+              Option.bind (constant_expression node) (fun expr ->
+                  match (qual_type expr, yojson_string_opt "value" expr) with
+                  | Some type_name, Some value -> (
+                      match parse_c_type target_info type_name with
+                      | CInt (_, bits) as ty when bits <= 64 ->
+                          Option.map
+                            (fun value -> CConstDecl { name; ty; value })
+                            (macro_integer_value ty value)
+                      | _ -> None)
+                  | _ -> None))
+      in
+      let rec evaluate = function
+        | [] -> []
+        | names -> (
+            let probes =
+              List.map
+                (fun name ->
+                  Printf.sprintf "enum { %s%s = (%s) };" prefix name name)
+                names
+              |> String.concat "\n"
+            in
+            write_file wrapper (include_source ^ probes ^ "\n");
+            let result =
+              run_command_capture ~prog:"clang"
+                ~args:
+                  ([
+                     "-Xclang";
+                     "-ast-dump=json";
+                     "-fsyntax-only";
+                     "-Werror=gnu-folding-constant";
+                     "-x";
+                     "c";
+                   ]
+                  @ include_flags @ [ wrapper ])
+                ()
+            in
+            match result.status with
+            | Unix.WEXITED 0 -> decode names (Yojson.from_string result.stdout)
+            | Unix.WEXITED _ ->
+                (* Optional invalid macros must not discard valid bindings. Only
+                   consume complete successful ASTs, never error-recovery nodes. *)
+                let half = List.length names / 2 in
+                if half = 0 then []
+                else
+                  let left = List.filteri (fun i _ -> i < half) names in
+                  let right = List.filteri (fun i _ -> i >= half) names in
+                  evaluate left @ evaluate right
+            | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
+                failwith "clang interrupted while evaluating C integer macros")
+      in
+      evaluate names
+  | Unix.WEXITED _ | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
+      failwith ("clang failed while querying C macros\n" ^ result.stderr)
+
 let top_level_nodes ast =
   let nodes = yojson_list "inner" ast in
   let rec drop_prelude = function
@@ -1040,7 +1167,7 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
   | Error message ->
       add_diagnostic diagnostics_rev loc message;
       { decls = []; diagnostics = List.rev !diagnostics_rev }
-  | Ok target_info -> (
+  | Ok target_info ->
       let wrapper = Filename.temp_file "haven-cimport" ".c" in
       write_file wrapper
         (Printf.sprintf "#include \"%s\"\n" (escape_string header));
@@ -1050,96 +1177,113 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
         @ [ wrapper ]
       in
       let result = run_command_capture ~prog:"clang" ~args:command () in
-      Sys.remove wrapper;
-      match result.status with
-      | Unix.WEXITED 0 -> (
-          try
-            let ast = Yojson.from_string result.stdout in
-            let nodes = top_level_nodes ast in
-            let node_by_id : (string, Yojson.t) Hashtbl.t =
-              Hashtbl.create 128
-            in
-            List.iter
-              (fun node ->
-                let id = node_id node in
-                if not (String.equal id "") then
-                  Hashtbl.replace node_by_id id node)
-              nodes;
-            let table : (string, int * c_decl) Hashtbl.t = Hashtbl.create 64 in
-            let remember key order decl =
-              Hashtbl.replace table key (order, decl)
-            in
-            nodes
-            |> List.iteri (fun index node ->
+      Fun.protect
+        ~finally:(fun () -> Sys.remove wrapper)
+        (fun () ->
+          match result.status with
+          | Unix.WEXITED 0 -> (
+              try
+                let ast = Yojson.from_string result.stdout in
+                let nodes = top_level_nodes ast in
+                let node_by_id : (string, Yojson.t) Hashtbl.t =
+                  Hashtbl.create 128
+                in
                 List.iter
-                  (fun decl ->
-                    let key =
-                      match decl with
-                      | CTypeForward name -> "type-forward:" ^ name
-                      | CTypeStruct (name, _) -> "type-struct:" ^ name
-                      | CTypeAlias (name, _) -> "type-alias:" ^ name
-                      | CFunctionDecl { name; _ } -> "fn:" ^ name
-                      | CVarDecl { name; _ } -> "var:" ^ name
-                      | CConstDecl { name; _ } -> "const:" ^ name
-                    in
-                    remember key index decl)
-                  (decls_of_node target_info node_by_id node));
-            let decls =
-              Hashtbl.to_seq_values table
-              |> List.of_seq
-              |> List.sort (fun (left, _) (right, _) -> Int.compare left right)
-              |> List.map snd
-              |> prune_unsupported_function_abis
-                   ~allow_pair32:
-                     (target_info.apple_arm64
-                     && C_abi.supports_pair32
-                          (Llvm_target.Target.default_triple ()))
-              |> prune_unlowerable_decls
-            in
-            let source = render_source decls in
-            if Sys.getenv_opt "HAVEN_CIMPORT_DEBUG" = Some "1" then
-              prerr_endline
-                (Printf.sprintf "[haven-cimport] %s\n%s" header source);
-            if String.equal source "" then
-              { decls = []; diagnostics = List.rev !diagnostics_rev }
-            else
-              let parsed =
-                Parser.parse_string
-                  ~filename:(Printf.sprintf "<cimport:%s>" header)
-                  source
-              in
-              {
-                decls = parsed.program.value.decls;
-                diagnostics = List.rev !diagnostics_rev;
-              }
-          with
-          | Failure message ->
+                  (fun node ->
+                    let id = node_id node in
+                    if not (String.equal id "") then
+                      Hashtbl.replace node_by_id id node)
+                  nodes;
+                let table : (string, int * c_decl) Hashtbl.t =
+                  Hashtbl.create 64
+                in
+                let remember key order decl =
+                  Hashtbl.replace table key (order, decl)
+                in
+                nodes
+                |> List.iteri (fun index node ->
+                    List.iter
+                      (fun decl ->
+                        let key =
+                          match decl with
+                          | CTypeForward name -> "type-forward:" ^ name
+                          | CTypeStruct (name, _) -> "type-struct:" ^ name
+                          | CTypeAlias (name, _) -> "type-alias:" ^ name
+                          | CFunctionDecl { name; _ } -> "fn:" ^ name
+                          | CVarDecl { name; _ } -> "var:" ^ name
+                          | CConstDecl { name; _ } -> "const:" ^ name
+                        in
+                        remember key index decl)
+                      (decls_of_node target_info node_by_id node));
+                let decls =
+                  Hashtbl.to_seq_values table
+                  |> List.of_seq
+                  |> List.sort (fun (left, _) (right, _) ->
+                      Int.compare left right)
+                  |> List.map snd
+                  |> prune_unsupported_function_abis
+                       ~allow_pair32:
+                         (target_info.apple_arm64
+                         && C_abi.supports_pair32
+                              (Llvm_target.Target.default_triple ()))
+                  |> prune_unlowerable_decls
+                in
+                let decls =
+                  decls
+                  @ integer_macro_decls target_info
+                      ~include_flags:
+                        (include_args ?sysroot search_dirs current_file)
+                      ~include_source:
+                        (Printf.sprintf "#include \"%s\"\n"
+                           (escape_string header))
+                      ~wrapper ~decls
+                in
+                let source = render_source decls in
+                if Sys.getenv_opt "HAVEN_CIMPORT_DEBUG" = Some "1" then
+                  prerr_endline
+                    (Printf.sprintf "[haven-cimport] %s\n%s" header source);
+                if String.equal source "" then
+                  { decls = []; diagnostics = List.rev !diagnostics_rev }
+                else
+                  let parsed =
+                    Parser.parse_string
+                      ~filename:(Printf.sprintf "<cimport:%s>" header)
+                      source
+                  in
+                  {
+                    decls = parsed.program.value.decls;
+                    diagnostics = List.rev !diagnostics_rev;
+                  }
+              with
+              | Failure message ->
+                  add_diagnostic diagnostics_rev loc
+                    (Printf.sprintf
+                       "failed to parse generated Haven for cimport %S: %s"
+                       header message);
+                  { decls = []; diagnostics = List.rev !diagnostics_rev }
+              | exn ->
+                  let message = Printexc.to_string exn in
+                  add_diagnostic diagnostics_rev loc
+                    (Printf.sprintf
+                       "failed to decode clang JSON for cimport %S: %s" header
+                       message);
+                  { decls = []; diagnostics = List.rev !diagnostics_rev })
+          | Unix.WEXITED code ->
               add_diagnostic diagnostics_rev loc
                 (Printf.sprintf
-                   "failed to parse generated Haven for cimport %S: %s" header
-                   message);
+                   "clang failed while expanding cimport %S with exit code %d\n\
+                    %s"
+                   header code result.stderr);
               { decls = []; diagnostics = List.rev !diagnostics_rev }
-          | exn ->
-              let message = Printexc.to_string exn in
+          | Unix.WSIGNALED signal ->
               add_diagnostic diagnostics_rev loc
-                (Printf.sprintf "failed to decode clang JSON for cimport %S: %s"
-                   header message);
+                (Printf.sprintf
+                   "clang terminated with signal %d while expanding cimport %S"
+                   signal header);
+              { decls = []; diagnostics = List.rev !diagnostics_rev }
+          | Unix.WSTOPPED signal ->
+              add_diagnostic diagnostics_rev loc
+                (Printf.sprintf
+                   "clang stopped with signal %d while expanding cimport %S"
+                   signal header);
               { decls = []; diagnostics = List.rev !diagnostics_rev })
-      | Unix.WEXITED code ->
-          add_diagnostic diagnostics_rev loc
-            (Printf.sprintf
-               "clang failed while expanding cimport %S with exit code %d\n%s"
-               header code result.stderr);
-          { decls = []; diagnostics = List.rev !diagnostics_rev }
-      | Unix.WSIGNALED signal ->
-          add_diagnostic diagnostics_rev loc
-            (Printf.sprintf
-               "clang terminated with signal %d while expanding cimport %S"
-               signal header);
-          { decls = []; diagnostics = List.rev !diagnostics_rev }
-      | Unix.WSTOPPED signal ->
-          add_diagnostic diagnostics_rev loc
-            (Printf.sprintf
-               "clang stopped with signal %d while expanding cimport %S" signal
-               header);
-          { decls = []; diagnostics = List.rev !diagnostics_rev })

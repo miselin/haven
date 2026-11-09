@@ -76,6 +76,125 @@ let run_variadic () =
   run_native ~name:"variadic" ~source:variadic_source ~harness:variadic_harness
     ()
 
+let macro_header =
+  {|
+#define FFI_NEG (-17)
+#define FFI_UNSIGNED 0xffffffffU
+#define FFI_LONG 2147483648L
+#define FFI_ULL 0xffffffffffffffffULL
+#define FFI_MIN (-9223372036854775807LL - 1)
+#define FFI_BOUNDARY (-4611686018427387904LL)
+#define FFI_ALIAS FFI_FLAGS
+#define FFI_FLAGS (FFI_UNSIGNED & (3U << 8))
+#define __FFI_BASE 012
+#define FFI_INTERNAL (__FFI_BASE + 1)
+#define FFI_REDEFINED 1
+#undef FFI_REDEFINED
+#define FFI_REDEFINED 23
+#define FFI_REMOVED 42
+#undef FFI_REMOVED
+#define FFI_STRING "text"
+#define FFI_FLOAT 1e3
+#define FFI_POINTER ((void (*)(void))-1)
+#define FFI_FUNCTION(x) ((x) + 1)
+#define FFI_CALL FFI_FUNCTION(4)
+#define FFI_CYCLE_A FFI_CYCLE_B
+#define FFI_CYCLE_B FFI_CYCLE_A
+#define FFI_CONTEXT __LINE__
+#define FFI_DIVZERO (1 / 0)
+#define FFI_BAD_SHIFT (1 << 40)
+#define match 7
+#define u32 32
+#define fvec2 2
+#define mat2x2 4
+#define _ 0
+#define new 1
+int check_constants(int neg, unsigned int flags, long wide,
+                    unsigned long long maximum, long long minimum, long long boundary,
+                    int redefined, int internal);
+|}
+
+let run_macros () =
+  with_temp_dir "haven-ffi-macro-import" (fun temp ->
+      write_file (Filename.concat temp "api.h") macro_header;
+      let path = Filename.concat temp "sut.hv" in
+      write_file path "cimport \"api.h\";";
+      let pipeline = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_no_diagnostics "macro imports typing" pipeline.typing.diagnostics;
+      let constants =
+        List.filter_map
+          (fun (decl : Core.top_decl) ->
+            match decl.value with
+            | Core.VDecl var -> Some (var.value.name.value, var.value.ty)
+            | _ -> None)
+          pipeline.core.program.value.decls
+      in
+      List.iter
+        (fun name ->
+          assert_true
+            ("unsupported macro imported: " ^ name)
+            (not (List.mem_assoc name constants)))
+        [
+          "FFI_REMOVED";
+          "FFI_STRING";
+          "FFI_FLOAT";
+          "FFI_POINTER";
+          "FFI_FUNCTION";
+          "FFI_CALL";
+          "FFI_CYCLE_A";
+          "FFI_CYCLE_B";
+          "FFI_CONTEXT";
+          "FFI_DIVZERO";
+          "FFI_BAD_SHIFT";
+          "__FFI_BASE";
+          "_LP64";
+          "match";
+          "u32";
+          "fvec2";
+          "mat2x2";
+          "_";
+          "new";
+        ];
+      List.iter
+        (fun (name, signedness, bits) ->
+          match List.assoc_opt name constants with
+          | Some { value = Core.NumericType numeric; _ } ->
+              assert_true
+                ("macro integer type: " ^ name)
+                (numeric.signedness = signedness && numeric.bits = bits)
+          | _ -> failwith ("missing integer macro: " ^ name))
+        [
+          ("FFI_NEG", Haven.Token.Signed, 32);
+          ("FFI_UNSIGNED", Haven.Token.Unsigned, 32);
+          ("FFI_ALIAS", Haven.Token.Unsigned, 32);
+          ("FFI_ULL", Haven.Token.Unsigned, 64);
+          ("FFI_MIN", Haven.Token.Signed, 64);
+        ]);
+  run_native ~header:macro_header ~name:"macros"
+    ~source:
+      {|
+cimport "api.h";
+pub impure fn sut() -> i32 {
+  if FFI_UNSIGNED / 2 != 2147483647 { ret 1; };
+  check_constants(FFI_NEG, FFI_ALIAS, FFI_LONG, FFI_ULL, FFI_MIN, FFI_BOUNDARY,
+                  FFI_REDEFINED, FFI_INTERNAL)
+}
+|}
+    ~harness:
+      {|
+#include "api.h"
+extern int sut(void);
+int check_constants(int neg, unsigned int flags, long wide,
+                    unsigned long long maximum, long long minimum, long long boundary,
+                    int redefined, int internal) {
+  return neg != FFI_NEG || flags != FFI_FLAGS || wide != FFI_LONG
+      || maximum != FFI_ULL || minimum != FFI_MIN || boundary != FFI_BOUNDARY
+      || redefined != FFI_REDEFINED || internal != FFI_INTERNAL;
+}
+int main(void) { return sut(); }
+|}
+    ()
+
 let pointer_header =
   {|
 typedef int (*Transform)(int);
@@ -437,6 +556,7 @@ pub fn narrow(f64 x) -> float { as<float>(x) }
        ]);
   run_native ~name:"narrow" ~source:narrow_source ~harness:narrow_harness ();
   run_variadic ();
+  run_macros ();
   run_native ~header:pointer_header ~name:"pointers" ~source:pointer_source
     ~harness:pointer_harness ();
   unsupported_layouts ()

@@ -186,6 +186,40 @@ pub impure fn main() -> i32 {
       ignore (find_named_function "add" imported_pipeline.core);
       ignore (find_named_function "main" imported_pipeline.core));
 
+  with_temp_dir "haven-cimport-macro-path" (fun root ->
+      let nested = Filename.concat root "nested" in
+      Unix.mkdir nested 0o700;
+      write_file
+        (Filename.concat root "api.h")
+        "#define API_FLAG 1\nint wrong_api(void);\n";
+      write_file
+        (Filename.concat nested "api.h")
+        "#define API_FLAG 2\nint right_api(void);\n";
+      let source = Filename.concat nested "sut.hv" in
+      write_file source "cimport \"api.h\";";
+      let cwd = Sys.getcwd () in
+      let pipeline =
+        Fun.protect
+          ~finally:(fun () -> Unix.chdir cwd)
+          (fun () ->
+            Unix.chdir root;
+            Analysis.Pipeline.run_cst (Haven.Parser.parse_file source))
+      in
+      assert_no_diagnostics "macro header path typing"
+        pipeline.typing.diagnostics;
+      ignore (find_named_function "right_api" pipeline.core);
+      assert_true "macro query used a different header from declarations"
+        (List.exists
+           (fun (decl : Core.top_decl) ->
+             match decl.value with
+             | Core.VDecl var when var.value.name.value = "API_FLAG" -> (
+                 match var.value.init_expr with
+                 | Some { value = Core.Literal literal; _ } ->
+                     literal.value = Core.Integer 2
+                 | _ -> false)
+             | _ -> false)
+           pipeline.core.program.value.decls));
+
   let previous_nix_cflags = Sys.getenv_opt "NIX_CFLAGS_COMPILE" in
   Fun.protect
     ~finally:(fun () ->

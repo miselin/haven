@@ -15,6 +15,11 @@ the executable.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
+- Object-like integer constant macros, including literals, macro references,
+  and integer expressions. Clang determines their values and target integer
+  types, preserving signedness and values through 64 bits. Expressions needing
+  casts, `sizeof`, enum names, or function-like expansion remain omitted, as do
+  floating-point, character, string, and pointer macros.
 - Variadic calls with default promotions: narrow integers become C `int`,
   and Haven `float` becomes C `double` in the variadic tail only. Promotion
   leaves an existing `f64` unchanged. Explicit C `double` parameters and
@@ -24,7 +29,8 @@ The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
 callbacks, narrow scalar returns in both directions, double precision,
-unsigned conversion boundaries, and NaN/signed-zero behavior. Run it without
+integer macro types and values, unsigned conversion boundaries, and
+NaN/signed-zero behavior. Run it without
 the slower ownership/native suites:
 
 ```sh
@@ -80,3 +86,27 @@ managed allocation beyond its explicit lease; use the `unsafe with` rules in
 math and stdio headers, calls `sqrt(double)`, and prints the difference between
 32-bit and 64-bit precision. Build it with `haven examples/ffi/double_math.hv
 -o /tmp/double_math` on macOS; add `--Xl -lm` on Linux.
+
+[`examples/ffi/sqlite.hv`](../examples/ffi/sqlite.hv) opens an in-memory SQLite
+database, binds an integer and an `f64` to a prepared statement, and iterates
+over two result rows. It uses imported `SQLITE_OK`, `SQLITE_ROW`, and
+`SQLITE_DONE` constants and checks both the returned values and completion
+status. Install SQLite's development headers (`sqlite3.h`) and library, then
+build and run it:
+
+```sh
+haven examples/ffi/sqlite.hv --Xl -lsqlite3 -o /tmp/haven-sqlite
+/tmp/haven-sqlite
+```
+
+Expected output, with exit status zero:
+
+```text
+id=7, value=1.25
+id=8, value=2.50
+```
+
+SQLite owns the database and prepared statement; Haven holds raw pointers.
+The example registers `defer` cleanup after each allocation attempt, so ordinary
+returns finalize the statement before closing the database. SQLite accepts
+null pointers in both cleanup calls, including on an allocation failure.
