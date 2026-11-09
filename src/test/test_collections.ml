@@ -8,7 +8,10 @@ let helpers =
    impure fn relocate_headers() -> i32; pub impure fn relocate_buffers() -> \
    i32; pub impure fn relocating_index() -> i32; pub impure fn check_pins(i32 \
    n) -> void; pub impure fn check_manual(i32 n) -> void; pub impure fn \
-   bad_utf8() -> cstr; pub impure fn fail_buffers(i32 n) -> void;\n"
+   bad_utf8() -> cstr; pub impure fn fail_buffers(i32 n) -> void; pub impure \
+   fn utf8_payload() -> u8*; pub impure fn utf8_embedded() -> u8*; pub impure \
+   fn utf8_bad_tail() -> u8*; pub impure fn utf8_valid_tail() -> u8*; pub \
+   impure fn utf8_overwrite() -> void;\n"
 
 let cases =
   [
@@ -105,6 +108,33 @@ let cases =
   let nul=rc new! str("a\0b");let rejected=rc_str_to_utf8(nul);if rejected!=nil {ret 9;};
  };check_manual(0);check_rc(0);gc_collect();check_gc(0);0 }|}
     );
+    ( "bounded_utf8",
+      {|pub impure fn sut()->i32 {
+ {let bytes=utf8_payload();let s=str_from_utf8(bytes,6);defer free s;
+  if s==nil || length(s)!=2 || s[0]!=233 || s[1]!=128512 {ret 1;};
+  let embedded=str_from_utf8(utf8_embedded(),3);defer free embedded;
+  if embedded==nil || length(embedded)!=3 || embedded[0]!=65 || embedded[1]!=0 || embedded[2]!=66 {ret 2;};
+  let tail=utf8_valid_tail();let clipped=str_from_utf8(tail,1);defer free clipped;
+  if clipped==nil || length(clipped)!=1 || clipped[0]!=65 {ret 3;};
+  if str_from_utf8(utf8_bad_tail(),2)!=nil || str_from_utf8(tail,2)!=nil {ret 4;};
+  let u8* nil_bytes=nil;let nil_empty=str_from_utf8(nil_bytes,0);
+  let empty_bytes=utf8_payload();let empty=str_from_utf8(empty_bytes,0);defer free empty;
+  if nil_empty!=nil || empty==nil || length(empty)!=0 {ret 5;};
+  {let r=rc_str_from_utf8(utf8_payload(),6);let g=gc_str_from_utf8(utf8_payload(),6);
+   if r==nil || g==nil || r[1]!=128512 || g[0]!=233 {ret 7;};};
+  let original=str_from_utf8(utf8_payload(),6);defer free original;
+  if str_from_utf8(utf8_payload(),as<u64>(-1))!=nil {ret 8;};
+  if original==nil || original[0]!=233 || original[1]!=128512 {ret 6;};
+  fail_buffers(1);
+  let failed_raw=str_from_utf8(utf8_payload(),6);
+  let failed_rc=rc_str_from_utf8(utf8_payload(),6);
+  let failed_gc=gc_str_from_utf8(utf8_payload(),6);
+  fail_buffers(0);
+  if failed_raw!=nil || failed_rc!=nil || failed_gc!=nil {ret 9;};
+  utf8_overwrite();
+  if original==nil || original[0]!=233 || original[1]!=128512 {ret 6;};
+ };check_manual(0);check_rc(0);gc_collect();check_gc(0);0 }|}
+    );
     ( "text_ffi",
       {|cimport "stdio.h"; pub impure fn sut()->i32 {
  {let b=gc new! cstr("Hello");unsafe with b as bytes {check_pins(2);relocate();if puts(bytes)<0 {ret 1;};};check_pins(0);};
@@ -159,7 +189,29 @@ let negatives () =
        vararg_errors);
   Test_memory.expect_error "text lease return" "escapes through return"
     "pub impure fn bad(rc cstr* p)->cstr {unsafe with p as bytes {ret \
-     bytes;};\"\"}"
+     bytes;};\"\"}";
+  let pointer_errors =
+    Test_memory.errors
+      "pub impure fn sut()->i32 {let cstr* p=nil;let s=str_from_utf8(p,1);0}"
+  in
+  let pointer_ok =
+    List.exists
+      (fun (d : Haven.Ast.Analysis.diagnostic) ->
+        d.category = Haven.Ast.Analysis.Semantic
+        && string_contains d.message "call argument type does not match")
+      pointer_errors
+  in
+  assert_true "bounded UTF-8 rejects wrong pointer type" pointer_ok;
+  let encode_errors =
+    Test_memory.errors
+      "pub impure fn sut()->i32 {let u8* p=nil;let b=str_to_utf8(\"x\",1);0}"
+  in
+  assert_true "UTF-8 encoding rejects a byte count"
+    (List.exists
+       (fun (d : Haven.Ast.Analysis.diagnostic) ->
+         d.category = Haven.Ast.Analysis.Semantic
+         && string_contains d.message "call argument count does not match")
+       encode_errors)
 
 let fatal_cases =
   [
@@ -196,6 +248,9 @@ let fatal_cases =
     ( "utf8_abort",
       "Haven: allocation failed",
       "let t=gc_str_from_utf8_or_abort(bad_utf8());" );
+    ( "bounded_utf8_abort",
+      "Haven: allocation failed",
+      "fail_buffers(1);let t=rc_str_from_utf8_or_abort(utf8_payload(),6);" );
   ]
 
 let run_fatal temp opt (name, message, body) =
@@ -248,6 +303,15 @@ int relocate_headers(void){return (int)__haven_gc_test_relocate_selected(1);}
 int relocate_buffers(void){return (int)__haven_gc_test_relocate_selected(2);}
 int relocating_index(void){if(relocate_headers()!=0 || relocate_buffers()!=1)abort();return 0;}
 const char *bad_utf8(void){return "\xc0\x80";}
+static unsigned char payload[]={0xc3,0xa9,0xf0,0x9f,0x98,0x80};
+static unsigned char embedded[]={65,0,66};
+static unsigned char bad_tail[]={65,0xe2,0x82};
+static unsigned char valid_tail[]={65,0xc3,0xa9};
+unsigned char *utf8_payload(void){return payload;}
+unsigned char *utf8_embedded(void){return embedded;}
+unsigned char *utf8_bad_tail(void){return bad_tail;}
+unsigned char *utf8_valid_tail(void){return valid_tail;}
+void utf8_overwrite(void){for(size_t i=0;i<sizeof(payload);i++)payload[i]=0;}
 |}
       in
       write_file

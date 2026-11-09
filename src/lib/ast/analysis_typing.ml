@@ -1717,8 +1717,13 @@ module Typing = struct
             let result =
               if encoding = 1 then ResolvedString else Collection_types.cstr
             in
+            let params =
+              if encoding = 1 && List.length actual = 2 then
+                [ ResolvedPointer (ResolvedInt (Unsigned, 8)); integer ]
+              else [ source ]
+            in
             Some
-              ( [ source ],
+              ( params,
                 if kind = Manual then ResolvedPointer result
                 else ResolvedManaged (kind, result) )
         | None -> (

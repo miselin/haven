@@ -89,10 +89,10 @@ math and stdio headers, calls `sqrt(double)`, and prints the difference between
 
 [`examples/ffi/sqlite.hv`](../examples/ffi/sqlite.hv) opens an in-memory SQLite
 database, binds an integer and an `f64` to a prepared statement, and iterates
-over two result rows. It uses imported `SQLITE_OK`, `SQLITE_ROW`, and
-`SQLITE_DONE` constants and checks both the returned values and completion
-status. Install SQLite's development headers (`sqlite3.h`) and library, then
-build and run it:
+over two result rows containing numbers and text. It uses imported
+`SQLITE_OK`, `SQLITE_ROW`, and `SQLITE_DONE` constants and checks both the
+returned values and completion status. Install SQLite's development headers
+(`sqlite3.h`) and library, then build and run it:
 
 ```sh
 haven examples/ffi/sqlite.hv --Xl -lsqlite3 -o /tmp/haven-sqlite
@@ -102,11 +102,28 @@ haven examples/ffi/sqlite.hv --Xl -lsqlite3 -o /tmp/haven-sqlite
 Expected output, with exit status zero:
 
 ```text
-id=7, value=1.25
-id=8, value=2.50
+id=7, value=1.25, text scalars=3
+id=8, value=2.50, text scalars=4
+copied text after finalize: 3 scalars, middle=U+0000
 ```
 
 SQLite owns the database and prepared statement; Haven holds raw pointers.
 The example registers `defer` cleanup after each allocation attempt, so ordinary
 returns finalize the statement before closing the database. SQLite accepts
 null pointers in both cleanup calls, including on an allocation failure.
+
+For each row, call `sqlite3_column_text` before `sqlite3_column_bytes`, then
+pass the returned `u8*` and byte count to `rc_str_from_utf8(bytes, count)`.
+The conversion copies exactly that range synchronously; it does not scan for
+a NUL terminator. The first row includes `A`, U+0000, and `é`: four UTF-8
+bytes become three native scalars. The example checks the owned copy after
+advancing the row and finalizing the statement, using length and scalar
+indexing because text `==` compares identity.
+
+SQLite's pointer must remain readable and stable through the conversion call;
+do not save it across `sqlite3_step`, `sqlite3_reset`, or `sqlite3_finalize`.
+The owned result no longer depends on SQLite's storage. A null pointer returns
+`nil` even with a zero count, preserving SQL NULL; a nonnull pointer with a
+zero count produces owned empty text. Malformed or truncated UTF-8, allocation
+failure, and counts above `PTRDIFF_MAX` also return `nil`. Check SQLite's column
+type and error status when those cases need to be distinguished from SQL NULL.
