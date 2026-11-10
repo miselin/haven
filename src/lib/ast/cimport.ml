@@ -1681,7 +1681,14 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
                   else if List.mem name floating_names then
                     Printf.sprintf "static const __auto_type %s%s = (%s);"
                       prefix name name
-                  else Printf.sprintf "enum { %s%s = (%s) };" prefix name name)
+                  else
+                    (* Clang 18 can silently fold invalid shifts in an enum.
+                       A typed initializer also checks the expression without
+                       coercing valid full-width constants to C int. *)
+                    Printf.sprintf
+                      "static const __auto_type __haven_cimport_check_%s = (%s);\n\
+                       enum { %s%s = (%s) };"
+                      name name prefix name name)
                 names
               |> String.concat "\n"
             in
@@ -1694,6 +1701,7 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
                      "-ast-dump=json";
                      "-fsyntax-only";
                      "-Werror=gnu-folding-constant";
+                     "-Werror=shift-count-overflow";
                      "-Werror=unknown-escape-sequence";
                      "-x";
                      "c";
