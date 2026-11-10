@@ -24,9 +24,10 @@ the executable.
   including narrow fixed-base enums, signed/unsigned 64-bit values, aliases,
   and implicit enumerators.
 - Object-like integer constant macros, including literals, macro references,
-  and integer expressions with C casts and `sizeof` using builtin type names or
-  header typedefs. Clang determines their values and target integer types,
-  preserving signedness and values through 64 bits. This includes macOS
+  and integer expressions with C casts and `sizeof` using builtin type names,
+  header typedefs, or declared struct/union tags. Clang determines their values
+  and target integer types, preserving signedness and values through 64 bits.
+  This includes macOS
   `CLOCKS_PER_SEC` and `INADDR_LOOPBACK`. Direct object-like ASCII string
   literals import as `cstr` constants, including SQLite's `SQLITE_VERSION` and
   `SQLITE_SOURCE_ID`. Clang interprets escapes and joins adjacent ordinary
@@ -39,7 +40,10 @@ the executable.
   Decimal and hexadecimal floating literals are supported, including exponents
   and signed zero. Floating aliases, expressions, non-finite values, character
   macros, and pointer macros remain omitted. Imported constants are immutable.
-  Integer expressions needing enum constants or struct/union tags remain
+  Tagged record sizes include opaque unions and bitfield records without
+  enabling their field access or by-value ABI. For example, macOS
+  `netinet/tcp.h`'s `TCP_MAXOLEN` imports despite using `sizeof(struct tcphdr)`.
+  Incomplete record sizes and integer expressions needing enum constants remain
   omitted. Numeric function-like expansion is supported inside
   object-like constants, including the integer-suffix token pasting used by
   `INTMAX_C` and `UINTMAX_C` in standard integer limits. Pasting calls require

@@ -89,6 +89,19 @@ let macro_header =
 typedef unsigned char FfiByte;
 typedef uint64_t FfiMask;
 typedef struct { uint8_t tag; uint64_t value; } FfiLayout;
+struct FfiTagged { uint8_t tag; uint64_t value; };
+union FfiUnion { uint64_t value; uint8_t bytes[17]; };
+struct FfiOpaque { unsigned int bits : 3; uint64_t value; };
+struct FfiIncomplete;
+struct FfiContextTag { int value; };
+#define FFI_TAGGED_SIZE sizeof(struct FfiTagged)
+#define FFI_UNION_SIZE sizeof(union FfiUnion)
+#define FFI_OPAQUE_SIZE sizeof(struct FfiOpaque)
+#define FFI_RECORD_BYTES(n) (sizeof(struct FfiTagged) * (n))
+#define FFI_TAGGED_ARRAY_SIZE FFI_RECORD_BYTES(3)
+#define FFI_INCOMPLETE_SIZE sizeof(struct FfiIncomplete)
+#define FfiContextTag __LINE__
+#define FFI_CONTEXT_TAG_SIZE sizeof(struct FfiContextTag)
 #define FFI_BYTE ((FfiByte)~0U)
 #define FFI_SIGNED_BYTE ((signed char)255)
 #define FFI_CAST_MAX ((FfiMask)-1)
@@ -184,7 +197,9 @@ int check_constants(int neg, unsigned int flags, long wide,
                     unsigned long long function_max, intmax_t standard_min,
                     uintmax_t standard_max, ptrdiff_t difference_max);
 int check_typed_constants(unsigned char byte, signed char negative,
-                          uint64_t maximum, size_t record_size, size_t primitive_size);
+                          uint64_t maximum, size_t record_size, size_t primitive_size,
+                          size_t tagged_size, size_t union_size, size_t opaque_size,
+                          size_t array_size);
 int check_strings(const char *version, const char *escaped, const char *joined,
                   const char *bytes, const char *empty);
 int check_floating_constants(double exponent, float rounded, double hex,
@@ -228,6 +243,8 @@ let run_macros () =
           "FFI_POINTER_INTEGER";
           "FFI_TYPED_CONTEXT";
           "FFI_CONTEXT_SIZE";
+          "FFI_INCOMPLETE_SIZE";
+          "FFI_CONTEXT_TAG_SIZE";
           "FFI_FUNCTION";
           "FFI_CONTEXT_CALL";
           "FFI_HIDDEN_CONTEXT";
@@ -270,6 +287,10 @@ let run_macros () =
           ("FFI_TYPED_CALL", Haven.Token.Unsigned, 64);
           ("FFI_SIZE", Haven.Token.Unsigned, Sys.word_size);
           ("FFI_PRIMITIVE_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_TAGGED_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_UNION_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_OPAQUE_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_TAGGED_ARRAY_SIZE", Haven.Token.Unsigned, Sys.word_size);
           ("FFI_UNSIGNED", Haven.Token.Unsigned, 32);
           ("FFI_ALIAS", Haven.Token.Unsigned, 32);
           ("FFI_ULL", Haven.Token.Unsigned, 64);
@@ -282,6 +303,19 @@ let run_macros () =
           ("UINTMAX_MAX", Haven.Token.Unsigned, 64);
           ("PTRDIFF_MAX", Haven.Token.Signed, 64);
         ];
+      List.iter
+        (fun name ->
+          assert_true
+            ("sizeof must not expose an unsupported record: " ^ name)
+            (List.exists
+               (fun (decl : Core.top_decl) ->
+                 match decl.value with
+                 | Core.TDecl ty ->
+                     ty.value.name.value = name
+                     && ty.value.data = Core.TypeDeclForward
+                 | _ -> false)
+               pipeline.core.program.value.decls))
+        [ "FfiUnion"; "FfiOpaque" ];
       List.iter
         (fun name ->
           assert_true
@@ -336,7 +370,9 @@ pub impure fn sut() -> i32 {
   if check_floating_constants(FFI_FLOAT, FFI_FLOAT32, FFI_FLOAT_HEX,
                               FFI_FLOAT_MIN, FFI_NEGATIVE_ZERO, M_PI, M_E) != 0 { ret 6; };
   if check_typed_constants(FFI_BYTE, FFI_SIGNED_BYTE, FFI_CAST_MAX,
-                           FFI_SIZE, FFI_PRIMITIVE_SIZE) != 0 { ret 4; };
+                           FFI_SIZE, FFI_PRIMITIVE_SIZE, FFI_TAGGED_SIZE,
+                           FFI_UNION_SIZE, FFI_OPAQUE_SIZE,
+                           FFI_TAGGED_ARRAY_SIZE) != 0 { ret 4; };
   check_constants(FFI_NEG, FFI_ALIAS, FFI_LONG, FFI_ULL, FFI_MIN, FFI_BOUNDARY,
                   FFI_REDEFINED, FFI_INTERNAL, FFI_CALL, FFI_NESTED, FFI_MAX,
                   INTMAX_MIN, UINTMAX_MAX, PTRDIFF_MAX)
@@ -374,9 +410,13 @@ int check_constants(int neg, unsigned int flags, long wide,
       || difference_max != PTRDIFF_MAX;
 }
 int check_typed_constants(unsigned char byte, signed char negative,
-                          uint64_t maximum, size_t record_size, size_t primitive_size) {
+                          uint64_t maximum, size_t record_size, size_t primitive_size,
+                          size_t tagged_size, size_t union_size, size_t opaque_size,
+                          size_t array_size) {
   return byte != FFI_BYTE || negative != FFI_SIGNED_BYTE || maximum != FFI_CAST_MAX
-      || record_size != FFI_SIZE || primitive_size != FFI_PRIMITIVE_SIZE;
+      || record_size != FFI_SIZE || primitive_size != FFI_PRIMITIVE_SIZE
+      || tagged_size != FFI_TAGGED_SIZE || union_size != FFI_UNION_SIZE
+      || opaque_size != FFI_OPAQUE_SIZE || array_size != FFI_TAGGED_ARRAY_SIZE;
 }
 int main(void) { return sut(); }
 |}

@@ -1328,7 +1328,9 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
    In particular, context-dependent builtins must not become constants at the
    generated probe's location. Function macros may paste integer suffixes, but
    not construct identifiers that could hide such a dependency. Known type
-   names permit casts and sizeof; active macros still take precedence. *)
+   names and record tags permit casts and sizeof; active macros still take
+   precedence. Clang can evaluate a record's size even when Haven cannot expose
+   its fields or pass it by value. *)
 let integer_macro_names ~type_names definitions =
   let definitions = List.to_seq definitions |> Hashtbl.of_seq in
   let checked = Hashtbl.create 64 in
@@ -1347,6 +1349,8 @@ let integer_macro_names ~type_names definitions =
       "const";
       "volatile";
       "sizeof";
+      "struct";
+      "union";
     ]
     @ type_names
   in
@@ -1815,7 +1819,8 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                       ~type_names:
                         (nodes
                         |> List.filter (fun node ->
-                            node_kind node = "TypedefDecl")
+                            List.mem (node_kind node)
+                              [ "TypedefDecl"; "RecordDecl" ])
                         |> List.map node_name)
                       ~include_flags:
                         (include_args ?sysroot search_dirs current_file)
