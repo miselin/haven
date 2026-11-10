@@ -1452,19 +1452,88 @@ let integer_macro_names ~type_names definitions =
       if Option.is_none params && valid_macro [] name then Some name else None)
   |> List.sort String.compare
 
-let direct_ascii_string_literal text =
+let direct_string_literals text =
   let len = String.length text in
-  len >= 2
-  && text.[0] = '"'
-  && text.[len - 1] = '"'
-  &&
-  let rec safe index =
-    index = len - 1
-    ||
-    let ch = text.[index] in
-    ch >= ' ' && ch <= '~' && ch <> '"' && ch <> '\\' && safe (index + 1)
+  let rec literal index =
+    index < len && text.[index] = '"' && contents (index + 1)
+  and contents index =
+    if index >= len then false
+    else
+      match text.[index] with
+      | '"' ->
+          let next = skip_spaces text (index + 1) in
+          next = len || literal next
+      | '\\' when index + 1 < len -> (
+          match text.[index + 1] with
+          | '\\' | '"' | '\'' | '?' | 'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v'
+          | '0' .. '7'
+          | 'x' | 'u' | 'U' ->
+              contents (index + 2)
+          | _ -> false)
+      | '\\' -> false
+      | ch -> ch >= ' ' && ch <= '~' && contents (index + 1)
   in
-  safe 1
+  literal 0
+
+let string_literal_source target_info node =
+  match (node_kind node, qual_type node, yojson_string_opt "value" node) with
+  | "StringLiteral", Some ty, Some text
+    when starts_with ~prefix:"\"" text && ends_with ~suffix:"\"" text -> (
+      match parse_c_type target_info ty with
+      | CArray (CInt (_, 8), size) ->
+          (* Clang joins literals and normalizes C escapes. Its printed spelling
+             still needs decoding: Haven's octal and control escapes differ. *)
+          let len = String.length text in
+          let buf = Buffer.create len in
+          let rec add ch next =
+            if ch = '\000' || Char.code ch > 127 then None
+            else (
+              Buffer.add_char buf ch;
+              loop next)
+          and loop index =
+            if index = len - 1 then
+              let value = Buffer.contents buf in
+              if String.length value + 1 = size then
+                Some (Printf.sprintf "\"%s\"" (escape_string value))
+              else None
+            else if index >= len - 1 then None
+            else
+              match text.[index] with
+              | '"' -> None
+              | '\\' when index + 1 < len - 1 -> (
+                  let next = index + 2 in
+                  match text.[index + 1] with
+                  | 'a' -> add '\007' next
+                  | 'b' -> add '\008' next
+                  | 'f' -> add '\012' next
+                  | 'n' -> add '\n' next
+                  | 'r' -> add '\r' next
+                  | 't' -> add '\t' next
+                  | 'v' -> add '\011' next
+                  | ('\\' | '"' | '\'' | '?') as ch -> add ch next
+                  | '0' .. '7' ->
+                      let rec octal index digits value =
+                        if
+                          digits < 3
+                          && index < len - 1
+                          && text.[index] >= '0'
+                          && text.[index] <= '7'
+                        then
+                          octal (index + 1) (digits + 1)
+                            ((value * 8)
+                            + Char.code text.[index]
+                            - Char.code '0')
+                        else (index, value)
+                      in
+                      let next, value = octal (index + 1) 0 0 in
+                      if value > 127 then None else add (Char.chr value) next
+                  | _ -> None)
+              | '\\' -> None
+              | ch -> add ch (index + 1)
+          in
+          loop 1
+      | _ -> None)
+  | _ -> None
 
 let direct_floating_literal text =
   let unsigned = text |> remove_prefix "-" |> remove_prefix "+" in
@@ -1554,11 +1623,20 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
           definitions
         |> List.filter exported
       in
+      let string_names =
+        List.filter_map
+          (fun (name, (params, value)) ->
+            if Option.is_none params && direct_string_literals value then
+              Some name
+            else None)
+          definitions
+        |> List.filter exported
+      in
       let names =
         integer_macro_names ~type_names definitions
         |> List.filter (fun name ->
             exported name && not (List.mem name floating_names))
-        |> fun names -> names @ floating_names
+        |> fun names -> names @ floating_names @ string_names
       in
       let prefix = "__haven_cimport_macro_" in
       let decode names ast =
@@ -1573,6 +1651,12 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
             let name = remove_prefix prefix raw_name in
             if not (starts_with ~prefix raw_name && List.mem name names) then
               None
+            else if List.mem name string_names then
+              Option.map
+                (fun value -> CConstDecl { name; ty = CString; value })
+                (match yojson_list "inner" node with
+                | [ child ] -> string_literal_source target_info child
+                | _ -> None)
             else if node_kind node = "VarDecl" then
               Option.map
                 (fun (ty, value) ->
@@ -1606,7 +1690,10 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
             let probes =
               List.map
                 (fun name ->
-                  if List.mem name floating_names then
+                  if List.mem name string_names then
+                    Printf.sprintf "static const char %s%s[] = %s;" prefix name
+                      name
+                  else if List.mem name floating_names then
                     Printf.sprintf "static const __auto_type %s%s = (%s);"
                       prefix name name
                   else Printf.sprintf "enum { %s%s = (%s) };" prefix name name)
@@ -1622,6 +1709,7 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
                      "-ast-dump=json";
                      "-fsyntax-only";
                      "-Werror=gnu-folding-constant";
+                     "-Werror=unknown-escape-sequence";
                      "-x";
                      "c";
                    ]
@@ -1640,22 +1728,9 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
                   let right = List.filteri (fun i _ -> i >= half) names in
                   evaluate left @ evaluate right
             | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
-                failwith "clang interrupted while evaluating C numeric macros")
+                failwith "clang interrupted while evaluating C macros")
       in
-      let strings =
-        definitions
-        |> List.filter_map (fun (name, (params, value)) ->
-            if
-              Option.is_none params
-              && direct_ascii_string_literal value
-              && is_valid_identifier name
-              && (not (should_skip_exported_name name))
-              && (not (List.mem name target_info.predefined_macro_names))
-              && not (List.mem name declared_names)
-            then Some (CConstDecl { name; ty = CString; value })
-            else None)
-      in
-      evaluate names @ strings
+      evaluate names
   | Unix.WEXITED _ | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
       failwith ("clang failed while querying C macros\n" ^ result.stderr)
 

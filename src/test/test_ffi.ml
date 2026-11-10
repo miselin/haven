@@ -118,8 +118,17 @@ typedef int FfiContextType;
 #undef FFI_REMOVED
 #define FFI_STRING "3.51.0"
 #define FFI_STRING_ALIAS FFI_STRING
-#define FFI_ESCAPED "line\n"
+#define FFI_ESCAPED "line\nquote\"back\\\t\a\b\f\r\v\?\'"
 #define FFI_CONCAT "two" "parts"
+#define FFI_STRING_BYTES "\x41" "2\1013\0123\177"
+#define FFI_STRING_EMPTY "" ""
+#define FFI_STRING_NUL "\0x"
+#define FFI_STRING_NONASCII "\200"
+#define FFI_STRING_WIDE L"wide"
+#define FFI_STRING_UTF8 u8"utf8"
+#define FFI_STRING_INVALID "bad\q"
+#define FFI_STRING_EXPRESSION ("offset" + 1)
+#define FFI_STRING_CONTEXT "file: " __FILE__
 #define FFI_FLOAT 1e3
 #define FFI_FLOAT32 1.000000059604644775390626F
 #define FFI_FLOAT_HEX 0x1.0000000000001p0
@@ -176,7 +185,8 @@ int check_constants(int neg, unsigned int flags, long wide,
                     uintmax_t standard_max, ptrdiff_t difference_max);
 int check_typed_constants(unsigned char byte, signed char negative,
                           uint64_t maximum, size_t record_size, size_t primitive_size);
-int check_string(const char *version);
+int check_strings(const char *version, const char *escaped, const char *joined,
+                  const char *bytes, const char *empty);
 int check_floating_constants(double exponent, float rounded, double hex,
                              double tiny, float signed_zero, double pi, double e);
 |}
@@ -204,8 +214,13 @@ let run_macros () =
         [
           "FFI_REMOVED";
           "FFI_STRING_ALIAS";
-          "FFI_ESCAPED";
-          "FFI_CONCAT";
+          "FFI_STRING_NUL";
+          "FFI_STRING_NONASCII";
+          "FFI_STRING_WIDE";
+          "FFI_STRING_UTF8";
+          "FFI_STRING_INVALID";
+          "FFI_STRING_EXPRESSION";
+          "FFI_STRING_CONTEXT";
           "FFI_FLOAT_ALIAS";
           "FFI_FLOAT_EXPRESSION";
           "FFI_NONFINITE";
@@ -267,12 +282,23 @@ let run_macros () =
           ("UINTMAX_MAX", Haven.Token.Unsigned, 64);
           ("PTRDIFF_MAX", Haven.Token.Signed, 64);
         ];
-      assert_true "string macro type"
-        (match List.assoc_opt "FFI_STRING" constants with
-        | Some { value = Core.CustomType { name = { value = "cstr"; _ } }; _ }
-          ->
-            true
-        | _ -> false);
+      List.iter
+        (fun name ->
+          assert_true
+            ("string macro type: " ^ name)
+            (match List.assoc_opt name constants with
+            | Some
+                { value = Core.CustomType { name = { value = "cstr"; _ } }; _ }
+              ->
+                true
+            | _ -> false))
+        [
+          "FFI_STRING";
+          "FFI_ESCAPED";
+          "FFI_CONCAT";
+          "FFI_STRING_BYTES";
+          "FFI_STRING_EMPTY";
+        ];
       List.iter
         (fun (name, ty) ->
           assert_true
@@ -305,7 +331,8 @@ pub impure fn sut() -> i32 {
   if FFI_UNSIGNED / 2 != 2147483647 { ret 1; };
   if FFI_FORWARDED_MAX != INTMAX_MAX { ret 2; };
   if FFI_TYPED_CALL != FFI_CAST_MAX { ret 3; };
-  if check_string(FFI_STRING) != 0 { ret 5; };
+  if check_strings(FFI_STRING, FFI_ESCAPED, FFI_CONCAT,
+                   FFI_STRING_BYTES, FFI_STRING_EMPTY) != 0 { ret 5; };
   if check_floating_constants(FFI_FLOAT, FFI_FLOAT32, FFI_FLOAT_HEX,
                               FFI_FLOAT_MIN, FFI_NEGATIVE_ZERO, M_PI, M_E) != 0 { ret 6; };
   if check_typed_constants(FFI_BYTE, FFI_SIGNED_BYTE, FFI_CAST_MAX,
@@ -320,7 +347,14 @@ pub impure fn sut() -> i32 {
 #include "api.h"
 #include <string.h>
 extern int sut(void);
-int check_string(const char *version) { return strcmp(version, FFI_STRING); }
+int check_strings(const char *version, const char *escaped, const char *joined,
+                  const char *bytes, const char *empty) {
+  return memcmp(version, FFI_STRING, sizeof(FFI_STRING))
+      || memcmp(escaped, FFI_ESCAPED, sizeof(FFI_ESCAPED))
+      || memcmp(joined, FFI_CONCAT, sizeof(FFI_CONCAT))
+      || memcmp(bytes, FFI_STRING_BYTES, sizeof(FFI_STRING_BYTES))
+      || memcmp(empty, FFI_STRING_EMPTY, sizeof(FFI_STRING_EMPTY));
+}
 int check_floating_constants(double exponent, float rounded, double hex,
                              double tiny, float signed_zero, double pi, double e) {
   return exponent != FFI_FLOAT || rounded != FFI_FLOAT32 || hex != FFI_FLOAT_HEX
