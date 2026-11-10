@@ -247,18 +247,40 @@ let macro_definitions text =
       if not (starts_with ~prefix:"#define " line) then None
       else
         let definition = remove_prefix "#define " line in
-        match String.index_opt definition ' ' with
-        | None -> None
-        | Some index ->
-            let name = String.sub definition 0 index in
-            (* Function-like definitions have '(' immediately after the name. *)
-            if not (String.for_all c_identifier_char name) then None
-            else
-              Some
-                ( name,
-                  String.sub definition (index + 1)
-                    (String.length definition - index - 1)
-                  |> trim ))
+        let len = String.length definition in
+        let rec name_end index =
+          if index < len && c_identifier_char definition.[index] then
+            name_end (index + 1)
+          else index
+        in
+        let finish = name_end 0 in
+        let name = String.sub definition 0 finish in
+        if finish = 0 then None
+        else if finish < len && definition.[finish] = '(' then
+          Option.bind (String.index_from_opt definition finish ')')
+            (fun close ->
+              let params =
+                String.sub definition (finish + 1) (close - finish - 1) |> trim
+              in
+              let params =
+                if params = "" then []
+                else String.split_on_char ',' params |> List.map trim
+              in
+              if
+                List.exists
+                  (fun param ->
+                    param = "" || not (String.for_all c_identifier_char param))
+                  params
+              then None
+              else
+                Some
+                  ( name,
+                    ( Some params,
+                      String.sub definition (close + 1) (len - close - 1)
+                      |> trim ) ))
+        else
+          Some
+            (name, (None, String.sub definition finish (len - finish) |> trim)))
 
 let load_target_info () =
   match !target_info_cache with
@@ -1294,12 +1316,27 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
   in
   (infos, blocked_enums)
 
-(* Admit only numeric expressions and references to other object-like numeric
-   macros. Casts, function calls, strings and context-dependent builtins are
-   deliberately excluded; Clang still checks and evaluates every candidate. *)
+(* Validate numeric macro dependencies before asking Clang to evaluate them.
+   In particular, context-dependent builtins must not become constants at the
+   generated probe's location. Function macros may paste integer suffixes, but
+   not construct identifiers that could hide such a dependency. *)
 let integer_macro_names definitions =
   let definitions = List.to_seq definitions |> Hashtbl.of_seq in
   let checked = Hashtbl.create 64 in
+  let rec uses_paste active name =
+    if List.mem name active then false
+    else
+      match Hashtbl.find_opt definitions name with
+      | None -> false
+      | Some (params, text) ->
+          contains_substring text "##"
+          || text
+             |> String.map (fun ch -> if c_identifier_char ch then ch else ' ')
+             |> String.split_on_char ' '
+             |> List.exists (fun token ->
+                 (not (List.mem token (Option.value ~default:[] params)))
+                 && uses_paste (name :: active) token)
+  in
   let rec valid_macro active name =
     if List.mem name active then false
     else
@@ -1309,35 +1346,62 @@ let integer_macro_names definitions =
           let valid =
             match Hashtbl.find_opt definitions name with
             | None -> false
-            | Some text -> valid_expression (name :: active) text
+            | Some (params, text) ->
+                valid_expression (name :: active)
+                  (Option.value ~default:[] params)
+                  text
           in
           Hashtbl.replace checked name valid;
           valid
-  and valid_expression active text =
+  and valid_expression ?(literal_args = false) active params text =
     let len = String.length text in
     let rec token_end index =
       if index < len && c_identifier_char text.[index] then token_end (index + 1)
       else index
     in
-    let rec loop index =
+    let rec loop index pastable =
       if index >= len then true
       else
         match text.[index] with
-        | ' ' | '\t' | '\r' | '\n' | '(' | ')' | '+' | '-' | '*' | '/' | '%'
-        | '~' | '!' | '&' | '|' | '^' | '<' | '>' | '=' | '?' | ':' ->
-            loop (index + 1)
-        | '0' .. '9' -> loop (token_end index)
+        | ' ' | '\t' | '\r' | '\n' -> loop (index + 1) pastable
+        | '(' | ')' | '+' | '-' | '*' | '/' | '%' | '~' | '!' | '&' | '|' | '^'
+        | '<' | '>' | '=' | '?' | ':' | ',' ->
+            loop (index + 1) false
+        | '0' .. '9' -> loop (token_end index) true
         | 'a' .. 'z' | 'A' .. 'Z' | '_' ->
             let finish = token_end index in
-            valid_macro active (String.sub text index (finish - index))
-            && loop finish
+            let name = String.sub text index (finish - index) in
+            let parameter = List.mem name params in
+            let valid_reference =
+              (not literal_args) && valid_macro active name
+              &&
+              let after = skip_spaces text finish in
+              if uses_paste [] name && after < len && text.[after] = '(' then
+                (* Pasted arguments are not macro-expanded first. Requiring raw
+                   numeric tokens prevents F(NAME) from producing NAMEL and
+                   expanding a hidden context-dependent macro. *)
+                let close = skip_balanced text after in
+                valid_expression ~literal_args:true active params
+                  (String.sub text after (close - after))
+              else true
+            in
+            (parameter || valid_reference) && loop finish parameter
+        | '#' when pastable && starts_with_at text ~index ~prefix:"##" ->
+            let start = skip_spaces text (index + 2) in
+            let finish = token_end start in
+            let suffix = String.sub text start (finish - start) in
+            (not (List.mem suffix params))
+            && List.mem
+                 (String.lowercase_ascii suffix)
+                 [ "u"; "l"; "ll"; "ul"; "lu"; "ull"; "llu" ]
+            && loop finish true
         | _ -> false
     in
-    len > 0 && loop 0
+    len > 0 && loop 0 false
   in
-  Hashtbl.to_seq_keys definitions
-  |> List.of_seq
-  |> List.filter (valid_macro [])
+  Hashtbl.to_seq definitions |> List.of_seq
+  |> List.filter_map (fun (name, (params, _)) ->
+      if Option.is_none params && valid_macro [] name then Some name else None)
   |> List.sort String.compare
 
 let integer_macro_decls target_info ~include_flags ~include_source ~wrapper

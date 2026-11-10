@@ -78,6 +78,8 @@ let run_variadic () =
 
 let macro_header =
   {|
+#include <stdint.h>
+#include <stddef.h>
 #define FFI_NEG (-17)
 #define FFI_UNSIGNED 0xffffffffU
 #define FFI_LONG 2147483648L
@@ -98,6 +100,32 @@ let macro_header =
 #define FFI_POINTER ((void (*)(void))-1)
 #define FFI_FUNCTION(x) ((x) + 1)
 #define FFI_CALL FFI_FUNCTION(4)
+#define FFI_COMBINE(a, b) ((a) * 3 + (b))
+#define FFI_NESTED FFI_COMBINE(FFI_CALL, FFI_NEG)
+#define FFI_U64(v) (v ## ULL)
+#define FFI_MAX FFI_U64(18446744073709551615)
+#define FFI_CONTEXT_FUNCTION(x) ((x) + __LINE__)
+#define FFI_CONTEXT_CALL FFI_CONTEXT_FUNCTION(1)
+#define FFI_JOIN(a, b) a ## b
+#define FFI_HIDDEN_CONTEXT FFI_JOIN(__LI, NE__)
+#define NE__ 2
+#define FFI_SUFFIX_PARAMETER(a, L) a ## L
+#define FFI_PASTED_CONTEXT FFI_SUFFIX_PARAMETER(__LI, NE__)
+#define __LI 1
+#define FFI_SUFFIX_NAME 7
+#define FFI_SUFFIX_NAMEL __LINE__
+#define FFI_PASTE_SUFFIX(x) x ## L
+#define FFI_PASTED_ALIAS FFI_PASTE_SUFFIX(FFI_SUFFIX_NAME)
+#define FFI_FORWARD_SUFFIX(x) FFI_PASTE_SUFFIX(x)
+#define FFI_FORWARDED_MAX FFI_FORWARD_SUFFIX(9223372036854775807)
+#define FFI_FORWARDED_ALIAS FFI_FORWARD_SUFFIX(FFI_SUFFIX_NAME)
+#define FFI_STRINGIZE(x) #x
+#define FFI_STRING_CALL FFI_STRINGIZE(1)
+#define FFI_RUNTIME_FUNCTION(x) ((x) + runtime_value())
+#define FFI_RUNTIME_CALL FFI_RUNTIME_FUNCTION(1)
+#define FFI_FUNCTION_CYCLE(x) FFI_FUNCTION_CYCLE(x)
+#define FFI_CYCLIC_CALL FFI_FUNCTION_CYCLE(1)
+#define FFI_BAD_ARITY FFI_COMBINE(1)
 #define FFI_CYCLE_A FFI_CYCLE_B
 #define FFI_CYCLE_B FFI_CYCLE_A
 #define FFI_CONTEXT __LINE__
@@ -111,7 +139,9 @@ let macro_header =
 #define new 1
 int check_constants(int neg, unsigned int flags, long wide,
                     unsigned long long maximum, long long minimum, long long boundary,
-                    int redefined, int internal);
+                    int redefined, int internal, int call, int nested,
+                    unsigned long long function_max, intmax_t standard_min,
+                    uintmax_t standard_max, ptrdiff_t difference_max);
 |}
 
 let run_macros () =
@@ -140,7 +170,17 @@ let run_macros () =
           "FFI_FLOAT";
           "FFI_POINTER";
           "FFI_FUNCTION";
-          "FFI_CALL";
+          "FFI_CONTEXT_CALL";
+          "FFI_HIDDEN_CONTEXT";
+          "FFI_PASTED_CONTEXT";
+          "FFI_PASTED_ALIAS";
+          "FFI_FORWARDED_ALIAS";
+          "FFI_STRING_CALL";
+          "FFI_RUNTIME_CALL";
+          "FFI_CYCLIC_CALL";
+          "FFI_BAD_ARITY";
+          "FFI_COMBINE";
+          "FFI_U64";
           "FFI_CYCLE_A";
           "FFI_CYCLE_B";
           "FFI_CONTEXT";
@@ -169,6 +209,13 @@ let run_macros () =
           ("FFI_ALIAS", Haven.Token.Unsigned, 32);
           ("FFI_ULL", Haven.Token.Unsigned, 64);
           ("FFI_MIN", Haven.Token.Signed, 64);
+          ("FFI_CALL", Haven.Token.Signed, 32);
+          ("FFI_NESTED", Haven.Token.Signed, 32);
+          ("FFI_MAX", Haven.Token.Unsigned, 64);
+          ("FFI_FORWARDED_MAX", Haven.Token.Signed, 64);
+          ("INTMAX_MIN", Haven.Token.Signed, 64);
+          ("UINTMAX_MAX", Haven.Token.Unsigned, 64);
+          ("PTRDIFF_MAX", Haven.Token.Signed, 64);
         ]);
   run_native ~header:macro_header ~name:"macros"
     ~source:
@@ -176,8 +223,10 @@ let run_macros () =
 cimport "api.h";
 pub impure fn sut() -> i32 {
   if FFI_UNSIGNED / 2 != 2147483647 { ret 1; };
+  if FFI_FORWARDED_MAX != INTMAX_MAX { ret 2; };
   check_constants(FFI_NEG, FFI_ALIAS, FFI_LONG, FFI_ULL, FFI_MIN, FFI_BOUNDARY,
-                  FFI_REDEFINED, FFI_INTERNAL)
+                  FFI_REDEFINED, FFI_INTERNAL, FFI_CALL, FFI_NESTED, FFI_MAX,
+                  INTMAX_MIN, UINTMAX_MAX, PTRDIFF_MAX)
 }
 |}
     ~harness:
@@ -186,10 +235,15 @@ pub impure fn sut() -> i32 {
 extern int sut(void);
 int check_constants(int neg, unsigned int flags, long wide,
                     unsigned long long maximum, long long minimum, long long boundary,
-                    int redefined, int internal) {
+                    int redefined, int internal, int call, int nested,
+                    unsigned long long function_max, intmax_t standard_min,
+                    uintmax_t standard_max, ptrdiff_t difference_max) {
   return neg != FFI_NEG || flags != FFI_FLAGS || wide != FFI_LONG
       || maximum != FFI_ULL || minimum != FFI_MIN || boundary != FFI_BOUNDARY
-      || redefined != FFI_REDEFINED || internal != FFI_INTERNAL;
+      || redefined != FFI_REDEFINED || internal != FFI_INTERNAL
+      || call != FFI_CALL || nested != FFI_NESTED || function_max != FFI_MAX
+      || standard_min != INTMAX_MIN || standard_max != UINTMAX_MAX
+      || difference_max != PTRDIFF_MAX;
 }
 int main(void) { return sut(); }
 |}

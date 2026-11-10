@@ -25,8 +25,14 @@ the executable.
 - Object-like integer constant macros, including literals, macro references,
   and integer expressions. Clang determines their values and target integer
   types, preserving signedness and values through 64 bits. Expressions needing
-  casts, `sizeof`, enum names, or function-like expansion remain omitted, as do
-  floating-point, character, string, and pointer macros.
+  casts, `sizeof`, or enum names remain omitted, as do floating-point, character,
+  string, and pointer macros. Numeric function-like expansion is supported inside
+  object-like constants, including the integer-suffix token pasting used by
+  `INTMAX_C` and `UINTMAX_C` in standard integer limits. Pasting calls require
+  raw numeric arguments; macro-name arguments are conservatively omitted.
+  Function-like macros themselves are not Haven functions. Stringizing, general
+  identifier pasting, variadic macros, and context-dependent builtins such as
+  `__LINE__` stay excluded.
 - Variadic calls with default promotions: narrow integers become C `int`,
   and Haven `float` becomes C `double` in the variadic tail only. Promotion
   leaves an existing `f64` unchanged. Explicit C `double` parameters and
