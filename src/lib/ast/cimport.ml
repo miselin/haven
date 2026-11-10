@@ -1466,6 +1466,57 @@ let direct_ascii_string_literal text =
   in
   safe 1
 
+let direct_floating_literal text =
+  let unsigned = text |> remove_prefix "-" |> remove_prefix "+" in
+  let hex = starts_with ~prefix:"0x" (String.lowercase_ascii unsigned) in
+  let has_exponent =
+    String.exists
+      (fun ch -> if hex then ch = 'p' || ch = 'P' else ch = 'e' || ch = 'E')
+      text
+  in
+  (String.contains text '.' || has_exponent)
+  &&
+  let len = String.length text in
+  let number =
+    if len > 0 && List.mem text.[len - 1] [ 'f'; 'F'; 'l'; 'L' ] then
+      String.sub text 0 (len - 1)
+    else text
+  in
+  Option.is_some (float_of_string_opt number)
+
+let rec floating_literal_value target_info node =
+  match (node_kind node, yojson_list "inner" node) with
+  | "FloatingLiteral", _ -> (
+      match (qual_type node, yojson_string_opt "value" node) with
+      | Some type_name, Some value -> (
+          match
+            (parse_c_type target_info type_name, float_of_string_opt value)
+          with
+          | ((CFloat | CDouble) as ty), Some value when Float.is_finite value ->
+              Some (ty, value)
+          | _ -> None)
+      | _ -> None)
+  | "ParenExpr", [ child ] -> floating_literal_value target_info child
+  | "UnaryOperator", [ child ] -> (
+      match yojson_string_opt "opcode" node with
+      | Some "+" -> floating_literal_value target_info child
+      | Some "-" ->
+          Option.map
+            (fun (ty, value) -> (ty, -.value))
+            (floating_literal_value target_info child)
+      | _ -> None)
+  | _ -> None
+
+let floating_value_source value =
+  (* Haven literals have no exponent syntax. Every finite binary64 value has
+     an exact decimal expansion within 1074 fractional places. *)
+  let text = Printf.sprintf "%.1074f" value in
+  let rec finish index =
+    if text.[index] = '0' && text.[index - 1] <> '.' then finish (index - 1)
+    else index + 1
+  in
+  String.sub text 0 (finish (String.length text - 1))
+
 let constant_macro_decls target_info ~type_names ~include_flags ~include_source
     ~wrapper ~decls =
   let result =
@@ -1487,24 +1538,48 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
                 [ name ])
           decls
       in
+      let definitions = macro_definitions result.stdout in
+      let exported name =
+        is_valid_identifier name
+        && (not (should_skip_exported_name name))
+        && (not (List.mem name target_info.predefined_macro_names))
+        && not (List.mem name declared_names)
+      in
+      let floating_names =
+        List.filter_map
+          (fun (name, (params, value)) ->
+            if Option.is_none params && direct_floating_literal value then
+              Some name
+            else None)
+          definitions
+        |> List.filter exported
+      in
       let names =
-        integer_macro_names ~type_names (macro_definitions result.stdout)
+        integer_macro_names ~type_names definitions
         |> List.filter (fun name ->
-            is_valid_identifier name
-            && (not (should_skip_exported_name name))
-            && (not (List.mem name target_info.predefined_macro_names))
-            && not (List.mem name declared_names))
+            exported name && not (List.mem name floating_names))
+        |> fun names -> names @ floating_names
       in
       let prefix = "__haven_cimport_macro_" in
       let decode names ast =
         yojson_list "inner" ast
-        |> List.filter (fun node -> node_kind node = "EnumDecl")
-        |> List.concat_map (yojson_list "inner")
+        |> List.concat_map (fun node ->
+            match node_kind node with
+            | "EnumDecl" -> yojson_list "inner" node
+            | "VarDecl" -> [ node ]
+            | _ -> [])
         |> List.filter_map (fun node ->
             let raw_name = node_name node in
             let name = remove_prefix prefix raw_name in
             if not (starts_with ~prefix raw_name && List.mem name names) then
               None
+            else if node_kind node = "VarDecl" then
+              Option.map
+                (fun (ty, value) ->
+                  CConstDecl { name; ty; value = floating_value_source value })
+                (match yojson_list "inner" node with
+                | [ child ] -> floating_literal_value target_info child
+                | _ -> None)
             else
               Option.bind (constant_expression node) (fun expr ->
                   let type_name =
@@ -1531,7 +1606,10 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
             let probes =
               List.map
                 (fun name ->
-                  Printf.sprintf "enum { %s%s = (%s) };" prefix name name)
+                  if List.mem name floating_names then
+                    Printf.sprintf "static const __auto_type %s%s = (%s);"
+                      prefix name name
+                  else Printf.sprintf "enum { %s%s = (%s) };" prefix name name)
                 names
               |> String.concat "\n"
             in
@@ -1562,10 +1640,10 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
                   let right = List.filteri (fun i _ -> i >= half) names in
                   evaluate left @ evaluate right
             | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
-                failwith "clang interrupted while evaluating C integer macros")
+                failwith "clang interrupted while evaluating C numeric macros")
       in
       let strings =
-        macro_definitions result.stdout
+        definitions
         |> List.filter_map (fun (name, (params, value)) ->
             if
               Option.is_none params

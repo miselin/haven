@@ -85,6 +85,7 @@ let macro_header =
   {|
 #include <stdint.h>
 #include <stddef.h>
+#include <math.h>
 typedef unsigned char FfiByte;
 typedef uint64_t FfiMask;
 typedef struct { uint8_t tag; uint64_t value; } FfiLayout;
@@ -120,6 +121,14 @@ typedef int FfiContextType;
 #define FFI_ESCAPED "line\n"
 #define FFI_CONCAT "two" "parts"
 #define FFI_FLOAT 1e3
+#define FFI_FLOAT32 1.000000059604644775390626F
+#define FFI_FLOAT_HEX 0x1.0000000000001p0
+#define FFI_FLOAT_MIN 0x1p-1074
+#define FFI_NEGATIVE_ZERO -0.0f
+#define FFI_EXTENDED 1.25L
+#define FFI_FLOAT_ALIAS FFI_FLOAT
+#define FFI_FLOAT_EXPRESSION (1.0 + 2.0)
+#define FFI_NONFINITE 1e1000
 #define FFI_POINTER ((void (*)(void))-1)
 #define FFI_FUNCTION(x) ((x) + 1)
 #define FFI_CALL FFI_FUNCTION(4)
@@ -168,6 +177,8 @@ int check_constants(int neg, unsigned int flags, long wide,
 int check_typed_constants(unsigned char byte, signed char negative,
                           uint64_t maximum, size_t record_size, size_t primitive_size);
 int check_string(const char *version);
+int check_floating_constants(double exponent, float rounded, double hex,
+                             double tiny, float signed_zero, double pi, double e);
 |}
 
 let run_macros () =
@@ -195,7 +206,9 @@ let run_macros () =
           "FFI_STRING_ALIAS";
           "FFI_ESCAPED";
           "FFI_CONCAT";
-          "FFI_FLOAT";
+          "FFI_FLOAT_ALIAS";
+          "FFI_FLOAT_EXPRESSION";
+          "FFI_NONFINITE";
           "FFI_POINTER";
           "FFI_POINTER_INTEGER";
           "FFI_TYPED_CONTEXT";
@@ -259,7 +272,31 @@ let run_macros () =
         | Some { value = Core.CustomType { name = { value = "cstr"; _ } }; _ }
           ->
             true
-        | _ -> false));
+        | _ -> false);
+      List.iter
+        (fun (name, ty) ->
+          assert_true
+            ("floating macro type: " ^ name)
+            (match List.assoc_opt name constants with
+            | Some actual -> actual.value = ty
+            | None -> false))
+        [
+          ("FFI_FLOAT", Core.F64Type);
+          ("FFI_FLOAT32", Core.FloatType);
+          ("FFI_FLOAT_HEX", Core.F64Type);
+          ("FFI_FLOAT_MIN", Core.F64Type);
+          ("FFI_NEGATIVE_ZERO", Core.FloatType);
+          ("M_PI", Core.F64Type);
+        ];
+      assert_true "long double macro follows the verified target boundary"
+        (List.mem_assoc "FFI_EXTENDED" constants = long_double_supported ());
+      write_file path
+        "cimport \"api.h\"; pub impure fn rejected() -> void { M_PI = 0.0; }";
+      let rejected = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_diagnostic_category "floating macro assignment category"
+        Analysis.Semantic rejected.semantic.diagnostics;
+      assert_any_diagnostic_message_contains "floating macro assignment wording"
+        "assignment to immutable binding M_PI" rejected.semantic.diagnostics);
   run_native ~header:macro_header ~name:"macros"
     ~source:
       {|
@@ -269,6 +306,8 @@ pub impure fn sut() -> i32 {
   if FFI_FORWARDED_MAX != INTMAX_MAX { ret 2; };
   if FFI_TYPED_CALL != FFI_CAST_MAX { ret 3; };
   if check_string(FFI_STRING) != 0 { ret 5; };
+  if check_floating_constants(FFI_FLOAT, FFI_FLOAT32, FFI_FLOAT_HEX,
+                              FFI_FLOAT_MIN, FFI_NEGATIVE_ZERO, M_PI, M_E) != 0 { ret 6; };
   if check_typed_constants(FFI_BYTE, FFI_SIGNED_BYTE, FFI_CAST_MAX,
                            FFI_SIZE, FFI_PRIMITIVE_SIZE) != 0 { ret 4; };
   check_constants(FFI_NEG, FFI_ALIAS, FFI_LONG, FFI_ULL, FFI_MIN, FFI_BOUNDARY,
@@ -282,6 +321,12 @@ pub impure fn sut() -> i32 {
 #include <string.h>
 extern int sut(void);
 int check_string(const char *version) { return strcmp(version, FFI_STRING); }
+int check_floating_constants(double exponent, float rounded, double hex,
+                             double tiny, float signed_zero, double pi, double e) {
+  return exponent != FFI_FLOAT || rounded != FFI_FLOAT32 || hex != FFI_FLOAT_HEX
+      || tiny != FFI_FLOAT_MIN || signed_zero != 0.0f || !signbit(signed_zero)
+      || pi != M_PI || e != M_E;
+}
 int check_constants(int neg, unsigned int flags, long wide,
                     unsigned long long maximum, long long minimum, long long boundary,
                     int redefined, int internal, int call, int nested,

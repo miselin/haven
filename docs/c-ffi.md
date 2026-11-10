@@ -29,7 +29,13 @@ the executable.
   `CLOCKS_PER_SEC` and `INADDR_LOOPBACK`. Direct object-like printable ASCII
   string literals import as `cstr` constants, including SQLite's
   `SQLITE_VERSION` and `SQLITE_SOURCE_ID`. String aliases, escapes, and joined
-  literals remain omitted, as do floating-point, character, and pointer macros.
+  literals remain omitted. Direct finite floating-point literals also import,
+  including `math.h`'s `M_PI` and `M_E`. Clang determines their rounded values:
+  `f`/`F` suffixes retain `float`, unsuffixed literals use `f64`, and `l`/`L`
+  suffixes require the verified binary64 `long double` target described below.
+  Decimal and hexadecimal floating literals are supported, including exponents
+  and signed zero. Floating aliases, expressions, non-finite values, character
+  macros, and pointer macros remain omitted. Imported constants are immutable.
   Integer expressions needing enum constants or struct/union tags remain
   omitted. Numeric function-like expansion is supported inside
   object-like constants, including the integer-suffix token pasting used by
@@ -68,9 +74,9 @@ The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
 callbacks, narrow scalar returns in both directions, double precision,
-external globals, integer macro types and values, direct string macros,
-unsigned conversion boundaries, and NaN/signed-zero behavior. Run it without
-the slower ownership/native suites:
+external globals, integer and floating macro types and values, direct string
+macros, unsigned conversion boundaries, and NaN/signed-zero behavior. Run it
+without the slower ownership/native suites:
 
 ```sh
 cd src
