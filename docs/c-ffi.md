@@ -26,9 +26,12 @@ the executable.
   and integer expressions with C casts and `sizeof` using builtin type names or
   header typedefs. Clang determines their values and target integer types,
   preserving signedness and values through 64 bits. This includes macOS
-  `CLOCKS_PER_SEC` and `INADDR_LOOPBACK`. Expressions needing enum constants or
-  struct/union tags remain omitted, as do floating-point, character, string, and
-  pointer macros. Numeric function-like expansion is supported inside
+  `CLOCKS_PER_SEC` and `INADDR_LOOPBACK`. Direct object-like printable ASCII
+  string literals import as `cstr` constants, including SQLite's
+  `SQLITE_VERSION` and `SQLITE_SOURCE_ID`. String aliases, escapes, and joined
+  literals remain omitted, as do floating-point, character, and pointer macros.
+  Integer expressions needing enum constants or struct/union tags remain
+  omitted. Numeric function-like expansion is supported inside
   object-like constants, including the integer-suffix token pasting used by
   `INTMAX_C` and `UINTMAX_C` in standard integer limits. Pasting calls require
   raw numeric arguments; macro-name arguments are conservatively omitted.
@@ -65,8 +68,9 @@ The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
 callbacks, narrow scalar returns in both directions, double precision,
-external globals, integer macro types and values, unsigned conversion boundaries,
-and NaN/signed-zero behavior. Run it without the slower ownership/native suites:
+external globals, integer macro types and values, direct string macros,
+unsigned conversion boundaries, and NaN/signed-zero behavior. Run it without
+the slower ownership/native suites:
 
 ```sh
 cd src

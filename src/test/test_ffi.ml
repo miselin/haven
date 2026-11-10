@@ -115,7 +115,10 @@ typedef int FfiContextType;
 #define FFI_REDEFINED 23
 #define FFI_REMOVED 42
 #undef FFI_REMOVED
-#define FFI_STRING "text"
+#define FFI_STRING "3.51.0"
+#define FFI_STRING_ALIAS FFI_STRING
+#define FFI_ESCAPED "line\n"
+#define FFI_CONCAT "two" "parts"
 #define FFI_FLOAT 1e3
 #define FFI_POINTER ((void (*)(void))-1)
 #define FFI_FUNCTION(x) ((x) + 1)
@@ -164,6 +167,7 @@ int check_constants(int neg, unsigned int flags, long wide,
                     uintmax_t standard_max, ptrdiff_t difference_max);
 int check_typed_constants(unsigned char byte, signed char negative,
                           uint64_t maximum, size_t record_size, size_t primitive_size);
+int check_string(const char *version);
 |}
 
 let run_macros () =
@@ -188,7 +192,9 @@ let run_macros () =
             (not (List.mem_assoc name constants)))
         [
           "FFI_REMOVED";
-          "FFI_STRING";
+          "FFI_STRING_ALIAS";
+          "FFI_ESCAPED";
+          "FFI_CONCAT";
           "FFI_FLOAT";
           "FFI_POINTER";
           "FFI_POINTER_INTEGER";
@@ -247,7 +253,13 @@ let run_macros () =
           ("INTMAX_MIN", Haven.Token.Signed, 64);
           ("UINTMAX_MAX", Haven.Token.Unsigned, 64);
           ("PTRDIFF_MAX", Haven.Token.Signed, 64);
-        ]);
+        ];
+      assert_true "string macro type"
+        (match List.assoc_opt "FFI_STRING" constants with
+        | Some { value = Core.CustomType { name = { value = "cstr"; _ } }; _ }
+          ->
+            true
+        | _ -> false));
   run_native ~header:macro_header ~name:"macros"
     ~source:
       {|
@@ -256,6 +268,7 @@ pub impure fn sut() -> i32 {
   if FFI_UNSIGNED / 2 != 2147483647 { ret 1; };
   if FFI_FORWARDED_MAX != INTMAX_MAX { ret 2; };
   if FFI_TYPED_CALL != FFI_CAST_MAX { ret 3; };
+  if check_string(FFI_STRING) != 0 { ret 5; };
   if check_typed_constants(FFI_BYTE, FFI_SIGNED_BYTE, FFI_CAST_MAX,
                            FFI_SIZE, FFI_PRIMITIVE_SIZE) != 0 { ret 4; };
   check_constants(FFI_NEG, FFI_ALIAS, FFI_LONG, FFI_ULL, FFI_MIN, FFI_BOUNDARY,
@@ -266,7 +279,9 @@ pub impure fn sut() -> i32 {
     ~harness:
       {|
 #include "api.h"
+#include <string.h>
 extern int sut(void);
+int check_string(const char *version) { return strcmp(version, FFI_STRING); }
 int check_constants(int neg, unsigned int flags, long wide,
                     unsigned long long maximum, long long minimum, long long boundary,
                     int redefined, int internal, int call, int nested,

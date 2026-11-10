@@ -1452,7 +1452,21 @@ let integer_macro_names ~type_names definitions =
       if Option.is_none params && valid_macro [] name then Some name else None)
   |> List.sort String.compare
 
-let integer_macro_decls target_info ~type_names ~include_flags ~include_source
+let direct_ascii_string_literal text =
+  let len = String.length text in
+  len >= 2
+  && text.[0] = '"'
+  && text.[len - 1] = '"'
+  &&
+  let rec safe index =
+    index = len - 1
+    ||
+    let ch = text.[index] in
+    ch >= ' ' && ch <= '~' && ch <> '"' && ch <> '\\' && safe (index + 1)
+  in
+  safe 1
+
+let constant_macro_decls target_info ~type_names ~include_flags ~include_source
     ~wrapper ~decls =
   let result =
     run_command_capture ~prog:"clang"
@@ -1550,7 +1564,20 @@ let integer_macro_decls target_info ~type_names ~include_flags ~include_source
             | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
                 failwith "clang interrupted while evaluating C integer macros")
       in
-      evaluate names
+      let strings =
+        macro_definitions result.stdout
+        |> List.filter_map (fun (name, (params, value)) ->
+            if
+              Option.is_none params
+              && direct_ascii_string_literal value
+              && is_valid_identifier name
+              && (not (should_skip_exported_name name))
+              && (not (List.mem name target_info.predefined_macro_names))
+              && not (List.mem name declared_names)
+            then Some (CConstDecl { name; ty = CString; value })
+            else None)
+      in
+      evaluate names @ strings
   | Unix.WEXITED _ | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
       failwith ("clang failed while querying C macros\n" ^ result.stderr)
 
@@ -1650,7 +1677,7 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                 in
                 let decls =
                   decls
-                  @ integer_macro_decls target_info
+                  @ constant_macro_decls target_info
                       ~type_names:
                         (nodes
                         |> List.filter (fun node ->
