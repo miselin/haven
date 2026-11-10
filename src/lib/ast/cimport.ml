@@ -922,33 +922,14 @@ let decls_of_node target_info node_by_id enum_infos blocked_enums json =
             else
               match parse_c_type target_info ty_text with
               | CFunction (param_types, return_type, vararg) ->
-                  let param_nodes =
-                    yojson_list "inner" json
-                    |> List.filter (fun child ->
-                        String.equal (node_kind child) "ParmVarDecl")
-                  in
+                  (* C parameter names have no linkage significance and may
+                     be Haven keywords or collide with unnamed placeholders. *)
                   let params =
                     List.mapi
-                      (fun index ty ->
-                        let param_name =
-                          match List.nth_opt param_nodes index with
-                          | Some param ->
-                              let name = node_name param in
-                              if String.equal name "" then
-                                Printf.sprintf "p%d" index
-                              else name
-                          | None -> Printf.sprintf "p%d" index
-                        in
-                        (param_name, ty))
+                      (fun index ty -> (Printf.sprintf "p%d" index, ty))
                       param_types
                   in
                   if
-                    List.exists
-                      (fun (param_name, _) ->
-                        not (is_valid_identifier param_name))
-                      params
-                  then []
-                  else if
                     is_renderable_type return_type
                     && List.for_all
                          (fun (_, ty) -> is_renderable_type ty)

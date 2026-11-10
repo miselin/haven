@@ -388,6 +388,7 @@ typedef int (*Transform)(int);
 int get_value(int **out);
 unsigned char *get_bytes(void);
 int apply(Transform transform, int value);
+int keyword_parameters(int, int p0, int type, const int *data, int _, int fvec2);
 typedef int (*Visit)(void *context, int columns, char **values, char **names);
 int visit_rows(Visit callback, void *context);
 typedef struct { unsigned char tag; int value; float fraction; } Sample;
@@ -443,6 +444,8 @@ pub impure fn sut() -> i32 {
   if frozen_sample.tag != 251 || frozen_sample.value != 73 { ret 13; };
   counter_global = frozen_global;
   borrowed_global = fixed_global;
+  let i32 pixel = 73;
+  if keyword_parameters(7, -117, 5121, ref pixel, 251, 42) != 0 { ret 14; };
   0
 }
 |}
@@ -462,6 +465,9 @@ char *const fixed_global = "fixed";
 int get_value(int **out) { static int value = 1234; *out = &value; return 0; }
 unsigned char *get_bytes(void) { static unsigned char value[] = {251, 0}; return value; }
 int apply(Transform transform, int value) { return transform(value); }
+int keyword_parameters(int unnamed, int p0, int type, const int *data, int _, int fvec2) {
+  return unnamed != 7 || p0 != -117 || type != 5121 || *data != 73 || _ != 251 || fvec2 != 42;
+}
 int visit_rows(Visit callback, void *context) {
   char *names[] = {"number", "text"};
   char *first[] = {"7", "present"};

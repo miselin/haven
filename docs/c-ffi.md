@@ -15,6 +15,7 @@ the executable.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
+  Function parameter names may use Haven keywords without affecting imports.
 - External C globals. Top-level `const` objects import as immutable `data`,
   including qualified typedefs, arrays, and constant pointer objects. Other
   globals import as mutable `state`; `const char *` is a mutable pointer,
