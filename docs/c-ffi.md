@@ -23,10 +23,12 @@ the executable.
   including narrow fixed-base enums, signed/unsigned 64-bit values, aliases,
   and implicit enumerators.
 - Object-like integer constant macros, including literals, macro references,
-  and integer expressions. Clang determines their values and target integer
-  types, preserving signedness and values through 64 bits. Expressions needing
-  casts, `sizeof`, or enum names remain omitted, as do floating-point, character,
-  string, and pointer macros. Numeric function-like expansion is supported inside
+  and integer expressions with C casts and `sizeof` using builtin type names or
+  header typedefs. Clang determines their values and target integer types,
+  preserving signedness and values through 64 bits. This includes macOS
+  `CLOCKS_PER_SEC` and `INADDR_LOOPBACK`. Expressions needing enum constants or
+  struct/union tags remain omitted, as do floating-point, character, string, and
+  pointer macros. Numeric function-like expansion is supported inside
   object-like constants, including the integer-suffix token pasting used by
   `INTMAX_C` and `UINTMAX_C` in standard integer limits. Pasting calls require
   raw numeric arguments; macro-name arguments are conservatively omitted.

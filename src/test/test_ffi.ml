@@ -85,6 +85,21 @@ let macro_header =
   {|
 #include <stdint.h>
 #include <stddef.h>
+typedef unsigned char FfiByte;
+typedef uint64_t FfiMask;
+typedef struct { uint8_t tag; uint64_t value; } FfiLayout;
+#define FFI_BYTE ((FfiByte)~0U)
+#define FFI_SIGNED_BYTE ((signed char)255)
+#define FFI_CAST_MAX ((FfiMask)-1)
+#define FFI_SIZE sizeof(FfiLayout)
+#define FFI_PRIMITIVE_SIZE sizeof(unsigned long)
+#define FFI_TYPED_FUNCTION(t, v) ((t)(v))
+#define FFI_TYPED_CALL FFI_TYPED_FUNCTION(FfiMask, 0xffffffffffffffffULL)
+#define FFI_TYPED_CONTEXT ((FfiMask)__LINE__)
+#define FFI_POINTER_INTEGER ((uintptr_t)(void *)0)
+typedef int FfiContextType;
+#define FfiContextType __LINE__
+#define FFI_CONTEXT_SIZE sizeof(FfiContextType)
 #define FFI_NEG (-17)
 #define FFI_UNSIGNED 0xffffffffU
 #define FFI_LONG 2147483648L
@@ -147,6 +162,8 @@ int check_constants(int neg, unsigned int flags, long wide,
                     int redefined, int internal, int call, int nested,
                     unsigned long long function_max, intmax_t standard_min,
                     uintmax_t standard_max, ptrdiff_t difference_max);
+int check_typed_constants(unsigned char byte, signed char negative,
+                          uint64_t maximum, size_t record_size, size_t primitive_size);
 |}
 
 let run_macros () =
@@ -174,6 +191,9 @@ let run_macros () =
           "FFI_STRING";
           "FFI_FLOAT";
           "FFI_POINTER";
+          "FFI_POINTER_INTEGER";
+          "FFI_TYPED_CONTEXT";
+          "FFI_CONTEXT_SIZE";
           "FFI_FUNCTION";
           "FFI_CONTEXT_CALL";
           "FFI_HIDDEN_CONTEXT";
@@ -210,6 +230,12 @@ let run_macros () =
           | _ -> failwith ("missing integer macro: " ^ name))
         [
           ("FFI_NEG", Haven.Token.Signed, 32);
+          ("FFI_BYTE", Haven.Token.Unsigned, 8);
+          ("FFI_SIGNED_BYTE", Haven.Token.Signed, 8);
+          ("FFI_CAST_MAX", Haven.Token.Unsigned, 64);
+          ("FFI_TYPED_CALL", Haven.Token.Unsigned, 64);
+          ("FFI_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_PRIMITIVE_SIZE", Haven.Token.Unsigned, Sys.word_size);
           ("FFI_UNSIGNED", Haven.Token.Unsigned, 32);
           ("FFI_ALIAS", Haven.Token.Unsigned, 32);
           ("FFI_ULL", Haven.Token.Unsigned, 64);
@@ -229,6 +255,9 @@ cimport "api.h";
 pub impure fn sut() -> i32 {
   if FFI_UNSIGNED / 2 != 2147483647 { ret 1; };
   if FFI_FORWARDED_MAX != INTMAX_MAX { ret 2; };
+  if FFI_TYPED_CALL != FFI_CAST_MAX { ret 3; };
+  if check_typed_constants(FFI_BYTE, FFI_SIGNED_BYTE, FFI_CAST_MAX,
+                           FFI_SIZE, FFI_PRIMITIVE_SIZE) != 0 { ret 4; };
   check_constants(FFI_NEG, FFI_ALIAS, FFI_LONG, FFI_ULL, FFI_MIN, FFI_BOUNDARY,
                   FFI_REDEFINED, FFI_INTERNAL, FFI_CALL, FFI_NESTED, FFI_MAX,
                   INTMAX_MIN, UINTMAX_MAX, PTRDIFF_MAX)
@@ -249,6 +278,11 @@ int check_constants(int neg, unsigned int flags, long wide,
       || call != FFI_CALL || nested != FFI_NESTED || function_max != FFI_MAX
       || standard_min != INTMAX_MIN || standard_max != UINTMAX_MAX
       || difference_max != PTRDIFF_MAX;
+}
+int check_typed_constants(unsigned char byte, signed char negative,
+                          uint64_t maximum, size_t record_size, size_t primitive_size) {
+  return byte != FFI_BYTE || negative != FFI_SIGNED_BYTE || maximum != FFI_CAST_MAX
+      || record_size != FFI_SIZE || primitive_size != FFI_PRIMITIVE_SIZE;
 }
 int main(void) { return sut(); }
 |}

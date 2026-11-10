@@ -1346,10 +1346,29 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
 (* Validate numeric macro dependencies before asking Clang to evaluate them.
    In particular, context-dependent builtins must not become constants at the
    generated probe's location. Function macros may paste integer suffixes, but
-   not construct identifiers that could hide such a dependency. *)
-let integer_macro_names definitions =
+   not construct identifiers that could hide such a dependency. Known type
+   names permit casts and sizeof; active macros still take precedence. *)
+let integer_macro_names ~type_names definitions =
   let definitions = List.to_seq definitions |> Hashtbl.of_seq in
   let checked = Hashtbl.create 64 in
+  let type_names =
+    [
+      "char";
+      "short";
+      "int";
+      "long";
+      "signed";
+      "unsigned";
+      "_Bool";
+      "float";
+      "double";
+      "void";
+      "const";
+      "volatile";
+      "sizeof";
+    ]
+    @ type_names
+  in
   let rec uses_paste active name =
     if List.mem name active then false
     else
@@ -1400,7 +1419,9 @@ let integer_macro_names definitions =
             let name = String.sub text index (finish - index) in
             let parameter = List.mem name params in
             let valid_reference =
-              (not literal_args) && valid_macro active name
+              (not literal_args)
+              && (if Hashtbl.mem definitions name then valid_macro active name
+                  else List.mem name type_names)
               &&
               let after = skip_spaces text finish in
               if uses_paste [] name && after < len && text.[after] = '(' then
@@ -1431,8 +1452,8 @@ let integer_macro_names definitions =
       if Option.is_none params && valid_macro [] name then Some name else None)
   |> List.sort String.compare
 
-let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
-    ~decls =
+let integer_macro_decls target_info ~type_names ~include_flags ~include_source
+    ~wrapper ~decls =
   let result =
     run_command_capture ~prog:"clang"
       ~args:([ "-dM"; "-E"; "-x"; "c" ] @ include_flags @ [ wrapper ])
@@ -1453,7 +1474,7 @@ let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
           decls
       in
       let names =
-        integer_macro_names (macro_definitions result.stdout)
+        integer_macro_names ~type_names (macro_definitions result.stdout)
         |> List.filter (fun name ->
             is_valid_identifier name
             && (not (should_skip_exported_name name))
@@ -1472,7 +1493,15 @@ let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
               None
             else
               Option.bind (constant_expression node) (fun expr ->
-                  match (qual_type expr, yojson_string_opt "value" expr) with
+                  let type_name =
+                    match yojson_member_opt "type" expr with
+                    | Some ty -> (
+                        match yojson_string_opt "desugaredQualType" ty with
+                        | Some _ as name -> name
+                        | None -> qual_type expr)
+                    | None -> None
+                  in
+                  match (type_name, yojson_string_opt "value" expr) with
                   | Some type_name, Some value -> (
                       match parse_c_type target_info type_name with
                       | CInt (_, bits) as ty when bits <= 64 ->
@@ -1622,6 +1651,11 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                 let decls =
                   decls
                   @ integer_macro_decls target_info
+                      ~type_names:
+                        (nodes
+                        |> List.filter (fun node ->
+                            node_kind node = "TypedefDecl")
+                        |> List.map node_name)
                       ~include_flags:
                         (include_args ?sysroot search_dirs current_file)
                       ~include_source:
