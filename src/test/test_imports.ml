@@ -10,6 +10,7 @@ extern int counter;
 typedef const int ReadonlyInt;
 typedef ReadonlyInt ReadonlyAlias;
 extern ReadonlyAlias aliased;
+extern ReadonlyAlias aliased_values[2];
 extern const int frozen_values[2];
 extern int values[2];
 typedef struct { int value; } GlobalRecord;
@@ -27,6 +28,7 @@ extern const char *(*const fixed_callback)(const int *);
 extern volatile int observed;
 typedef volatile int ObservedInt;
 extern const ObservedInt frozen_observed;
+extern ObservedInt observed_values[2];
 extern int *volatile observed_pointer;
 |};
       let path = Filename.concat root "sut.hv" in
@@ -51,6 +53,7 @@ extern int *volatile observed_pointer;
           ("frozen", false);
           ("counter", true);
           ("aliased", false);
+          ("aliased_values", false);
           ("frozen_values", false);
           ("values", true);
           ("frozen_record", false);
@@ -68,7 +71,7 @@ extern int *volatile observed_pointer;
           assert_true
             ("volatile global must remain omitted: " ^ name)
             (not (List.mem_assoc name globals)))
-        [ "observed"; "frozen_observed"; "observed_pointer" ];
+        [ "observed"; "frozen_observed"; "observed_pointer"; "observed_values" ];
       List.iter
         (fun (name, assignment) ->
           write_file path
@@ -94,6 +97,93 @@ extern int *volatile observed_pointer;
           ("fixed_pointers", "fixed_pointers[0] = nil");
           ("fixed_callback", "fixed_callback = nil");
         ])
+
+let check_field_qualifiers () =
+  with_temp_dir "haven-field-qualifiers" (fun root ->
+      write_file
+        (Filename.concat root "api.h")
+        {|
+typedef const int Frozen;
+typedef Frozen FrozenAlias;
+typedef volatile int Observed;
+typedef int *Pointer;
+typedef struct { const int value; int tail; } ConstField;
+typedef struct { FrozenAlias values[2]; } ConstArray;
+typedef struct { Observed value; } VolatileField;
+typedef struct { int *const value; } ConstPointer;
+typedef struct { const Pointer value; } AliasPointer;
+typedef struct { int *volatile value; } VolatilePointer;
+typedef struct { ConstField inner; } Nested;
+typedef struct { const int *value; volatile int *observed; } Pointees;
+ConstField *inspect_const(void);
+VolatileField *inspect_volatile(void);
+Nested *inspect_nested(void);
+int bad_value(ConstField value);
+|};
+      let path = Filename.concat root "sut.hv" in
+      write_file path "cimport \"api.h\";";
+      let pipeline = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_no_diagnostics "qualified field typing" pipeline.typing.diagnostics;
+      let decls = pipeline.core.program.value.decls in
+      List.iter
+        (fun name ->
+          assert_true
+            ("qualified field record must remain opaque: " ^ name)
+            (List.exists
+               (fun (decl : Core.top_decl) ->
+                 match decl.value with
+                 | Core.TDecl ty ->
+                     ty.value.name.value = name
+                     && ty.value.data = Core.TypeDeclForward
+                 | _ -> false)
+               decls))
+        [
+          "ConstField";
+          "ConstArray";
+          "VolatileField";
+          "ConstPointer";
+          "AliasPointer";
+          "VolatilePointer";
+          "Nested";
+        ];
+      ignore (find_named_function "inspect_const" pipeline.core);
+      ignore (find_named_function "inspect_volatile" pipeline.core);
+      ignore (find_named_function "inspect_nested" pipeline.core);
+      assert_true "pointee qualifiers must not make the pointer field opaque"
+        (List.exists
+           (fun (decl : Core.top_decl) ->
+             match decl.value with
+             | Core.TDecl ty ->
+                 ty.value.name.value = "Pointees"
+                 && ty.value.data <> Core.TypeDeclForward
+             | _ -> false)
+           decls);
+      assert_true "qualified record by-value API must be omitted"
+        (not
+           (List.exists
+              (fun (decl : Core.top_decl) ->
+                match decl.value with
+                | Core.FDecl fn -> fn.value.name.value = "bad_value"
+                | _ -> false)
+              decls));
+      let source =
+        "cimport \"api.h\"; pub impure fn bad(ConstField* original) -> i32 { "
+        ^ "let mut ConstField* p = original; p[0].value = 7; 0 }"
+      in
+      write_file path source;
+      let rejected = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_diagnostic_category "const field write category"
+        Analysis.TypeVerify rejected.verify.diagnostics;
+      assert_any_diagnostic_message_contains "const field write wording"
+        "unresolved expression type" rejected.verify.diagnostics;
+      write_file path
+        "cimport \"api.h\"; pub impure fn bad(VolatileField* p) -> i32 { \
+         p[0].value }";
+      let rejected = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_diagnostic_category "volatile field read category"
+        Analysis.TypeVerify rejected.verify.diagnostics;
+      assert_any_diagnostic_message_contains "volatile field read wording"
+        "unresolved expression type" rejected.verify.diagnostics)
 
 let check_enum_guards () =
   with_temp_dir "haven-enum-guards" (fun root ->
@@ -251,6 +341,7 @@ ModeAgain *inspect_mode(void);
 
 let run () =
   check_global_qualifiers ();
+  check_field_qualifiers ();
   check_enum_guards ();
   with_temp_dir "haven-import" (fun root ->
       let lib_dir = Filename.concat root "lib" in

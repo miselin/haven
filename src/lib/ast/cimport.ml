@@ -473,7 +473,7 @@ let has_unsupported_c_syntax text =
          "aarch64_sve_pcs";
        ]
 
-let object_has_qualifier qualifier json =
+let rec object_has_qualifier ?(seen = []) node_by_id qualifier json =
   let text =
     match yojson_member_opt "type" json with
     | Some ty -> (
@@ -501,6 +501,23 @@ let object_has_qualifier qualifier json =
   qualifiers
   |> String.map (fun ch -> if c_identifier_char ch then ch else ' ')
   |> String.split_on_char ' ' |> List.mem qualifier
+  || (not (String.contains text '*'))
+     &&
+     let base =
+       match String.index_opt text '[' with
+       | Some index -> String.sub text 0 index
+       | None -> text
+     in
+     let base = trim (remove_qualifiers base) in
+     Hashtbl.fold
+       (fun _ node found ->
+         found
+         || node_kind node = "TypedefDecl"
+            && node_name node = base
+            && (not (List.mem base seen))
+            && object_has_qualifier ~seen:(base :: seen) node_by_id qualifier
+                 node)
+       node_by_id false
 
 let rec parse_c_type target_info text =
   let text = text |> remove_qualifiers |> trim in
@@ -751,7 +768,7 @@ let has_layout_attributes json =
         [ "PackedAttr"; "AlignedAttr"; "MaxFieldAlignmentAttr"; "ModeAttr" ])
     (yojson_list "inner" json)
 
-let field_decls target_info fields =
+let field_decls target_info node_by_id fields =
   let rec loop acc = function
     | [] -> Some (List.rev acc)
     | field :: rest -> (
@@ -760,6 +777,10 @@ let field_decls target_info fields =
         if should_skip_exported_name name || not (is_valid_identifier name) then
           None
         else if yojson_bool "isBitfield" field || has_layout_attributes field
+        then None
+        else if
+          object_has_qualifier node_by_id "const" field
+          || object_has_qualifier node_by_id "volatile" field
         then None
         else if ends_with ~suffix:"[]" ty_text then None
         else if has_unsupported_c_syntax ty_text then None
@@ -777,7 +798,7 @@ let record_is_union json qual =
   | Some "union" -> true
   | _ -> starts_with ~prefix:"union " qual
 
-let make_struct_decl target_info ~name json qual =
+let make_struct_decl target_info node_by_id ~name json qual =
   let fields =
     yojson_list "inner" json
     |> List.filter (fun child -> String.equal (node_kind child) "FieldDecl")
@@ -786,7 +807,7 @@ let make_struct_decl target_info ~name json qual =
   else if record_is_union json qual || has_layout_attributes json then
     Some (CTypeForward name)
   else
-    match field_decls target_info fields with
+    match field_decls target_info node_by_id fields with
     | Some rendered_fields -> Some (CTypeStruct (name, rendered_fields))
     | None -> Some (CTypeForward name)
 
@@ -895,14 +916,18 @@ let decls_of_node target_info node_by_id enum_infos blocked_enums json =
             let ty_text = Option.value ~default:"" (qual_type json) in
             if
               has_unsupported_c_syntax ty_text
-              || object_has_qualifier "volatile" json
+              || object_has_qualifier node_by_id "volatile" json
             then []
             else
               let ty = parse_c_type target_info ty_text in
               if is_renderable_type ty then
                 [
                   CVarDecl
-                    { name; ty; is_const = object_has_qualifier "const" json };
+                    {
+                      name;
+                      ty;
+                      is_const = object_has_qualifier node_by_id "const" json;
+                    };
                 ]
               else []
           with Failure _ -> [])
@@ -923,7 +948,10 @@ let decls_of_node target_info node_by_id enum_infos blocked_enums json =
               let typedef_qual = Option.value ~default:"" (qual_type json) in
               match tag_kind with
               | "RecordDecl" -> (
-                  match make_struct_decl target_info ~name tag typedef_qual with
+                  match
+                    make_struct_decl target_info node_by_id ~name tag
+                      typedef_qual
+                  with
                   | Some decl -> [ decl ]
                   | None -> [])
               | "EnumDecl" -> enum_decls enum_infos name tag
@@ -943,7 +971,7 @@ let decls_of_node target_info node_by_id enum_infos blocked_enums json =
         if String.equal name "" || not (is_valid_identifier name) then []
         else
           let qual = Printf.sprintf "struct %s" name in
-          match make_struct_decl target_info ~name json qual with
+          match make_struct_decl target_info node_by_id ~name json qual with
           | Some decl -> [ decl ]
           | None -> [])
     | "EnumDecl" ->

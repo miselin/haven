@@ -45,7 +45,13 @@ Annotate storage passed by reference: use `let mut i32 count = 0;` for a C
 Pointee qualifiers are not represented in Haven's raw-pointer types. Taking
 `ref` or casting a pointer does not grant permission to modify C-owned const
 storage. Volatile-qualified global objects are omitted because Haven does not
-emit volatile accesses. Use C accessor functions for volatile storage.
+emit volatile accesses. Records containing const- or volatile-qualified field
+objects also remain opaque, including qualified typedefs, array elements, and
+constant or volatile pointer objects. Their pointer APIs remain available, but
+field access and dependent by-value APIs are omitted. This does not apply to a
+mutable pointer field merely pointing at qualified storage: pointee qualifiers
+still have the raw-pointer limitation above. Use C accessor functions for
+qualified storage.
 
 The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
@@ -96,7 +102,8 @@ to records containing unsupported field types.
 
 Ordinary C records can be used through pointers. On Apple AArch64, the exact
 **Pair32** class also supports by-value parameters and returns: two direct
-32-bit C integer fields, with ordinary 8-byte size and 4-byte alignment.
+32-bit unqualified C integer fields, with ordinary 8-byte size and 4-byte
+alignment.
 Signed and unsigned fields may be mixed. Field typedefs, enum fields, nested
 records, vectors, special alignment/packing, and all other shapes remain
 excluded. Other targets still reject all C aggregate-by-value imports.

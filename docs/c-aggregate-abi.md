@@ -8,8 +8,8 @@ The first by-value record class is intentionally exact:
 typedef struct { int x; unsigned int y; } Pair32;
 ```
 
-Two **direct** 32-bit integer fields, ordinary layout, size eight bytes,
-alignment four bytes. Either signedness is allowed. Clang's target macros
+Two **direct, unqualified** 32-bit integer fields, ordinary layout, size eight
+bytes, alignment four bytes. Either signedness is allowed. Clang's target macros
 and LLVM's native target must both identify Apple AArch64 before `cimport`
 admits this class. The compiler also verifies the LLVM layout size/alignment.
 
