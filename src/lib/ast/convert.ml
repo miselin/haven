@@ -506,8 +506,10 @@ and cst_expr_to_surface (expr : Cst.expression) : Surface.expression =
                    Surface.unsafe = w.value.unsafe;
                    leases =
                      List.map
-                       (fun (e, id) ->
-                         (cst_expr_to_surface e, cst_identifier_to_surface id))
+                       (fun (e, ty, id) ->
+                         ( cst_expr_to_surface e,
+                           Option.map cst_type_to_surface ty,
+                           cst_identifier_to_surface id ))
                        w.value.leases;
                    body = cst_block_to_surface w.value.body;
                  })
@@ -1811,7 +1813,9 @@ and surface_expr_to_core st (expr : Surface.expression) : Core.expression =
         in
         let leases =
           List.concat_map
-            (fun ((source : Surface.expression), (name : Surface.identifier)) ->
+            (fun ( (source : Surface.expression),
+                   (ty : Surface.haven_type option),
+                   (name : Surface.identifier) ) ->
               let owner =
                 node name.loc
                   (Printf.sprintf "$lease.%d" name.loc.start_pos.pos_cnum)
@@ -1832,6 +1836,19 @@ and surface_expr_to_core st (expr : Surface.expression) : Core.expression =
                           operand = Some (node name.loc (Core.Identifier owner));
                           ty = None;
                         }))
+              in
+              let raw =
+                match ty with
+                | None -> raw
+                | Some target_type ->
+                    node target_type.loc
+                      (Core.As
+                         (node target_type.loc
+                            {
+                              Core.target_type =
+                                surface_type_to_core target_type;
+                              inner = raw;
+                            }))
               in
               let unpin =
                 node name.loc

@@ -93,6 +93,20 @@ let negatives () =
     (prefix
    ^ "pub impure fn bad(rc Node* p) -> Node* { unsafe with p as raw { ret raw; \
       }; nil }");
+  expect_error "typed return lease" "escapes through return"
+    (prefix
+   ^ "pub impure fn bad(rc Node* p) -> void* { unsafe with p as void* raw { \
+      ret raw; }; nil }");
+  expect_error "typed store lease" "escapes through a store"
+    (body
+       "let p = rc new Node; let mut void* escaped = nil; unsafe with p as \
+        void* raw { escaped = raw; };");
+  expect_error "typed scalar lease" "only be cast to raw pointer"
+    (body "let p = rc new Node; unsafe with p as i64 raw { raw; };");
+  expect_error "typed managed lease" "casts cannot erase"
+    (body "let p = rc new Node; unsafe with p as rc Node* raw { raw; };");
+  expect_error "typed free lease" "lease cannot be freed"
+    (body "let p = rc new Node; unsafe with p as void* raw { free raw; };");
   expect_error "managed foreign" "foreign managed signatures"
     (prefix
    ^ "pub impure fn external(rc Node* p) -> void; pub impure fn sut() -> i32 \
@@ -286,12 +300,12 @@ pub impure fn sut() -> i32 {
     root->value = 11; root->child = gc new! GNode;
     root->child->value = 23;
     let copy = root;
-    unsafe with root as raw { remember_pointer(as<void*>(raw), 0); };
+    unsafe with root as void* raw { remember_pointer(raw, 0); };
     if relocate() != 2 { ret 1; };
     if root != copy || copy->value != 11 || copy->child->value != 23 { ret 2; };
     fail_allocations(1); if relocate() != 0 { ret 11; }; fail_allocations(0);
     if copy->value != 11 || copy->child->value != 23 { ret 12; };
-    unsafe with copy as raw { check_pointer(as<void*>(raw), 0, 1); };
+    unsafe with copy as void* raw { check_pointer(raw, 0, 1); };
     root = nil; gc_collect(); check_gc(2);
     let mut edge = copy->child;
     copy->child = nil; gc_collect(); check_gc(2);

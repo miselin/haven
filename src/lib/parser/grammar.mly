@@ -282,7 +282,11 @@ allocation_failure:
   ;
 
 memory_operand:
-  | e=expr AS id=identifier { (e, id) }
+  | e=expr AS id=identifier { (e, None, id) }
+
+unsafe_memory_operand:
+  | operand=memory_operand { operand }
+  | e=expr AS t=haven_type id=identifier { (e, Some t, id) }
   ;
 
 unary:
@@ -323,7 +327,7 @@ primary:
   | m=match_expr { mk_expr $startpos $endpos (Match m) }
   | GC_COLLECT LPAREN RPAREN { mk_expr $startpos $endpos (Memory (mk_loc $startpos $endpos { op = Collect; operand = None; ty = None })) }
   | WITH leases=separated_nonempty_list(COMMA, memory_operand) body=block { mk_expr $startpos $endpos (With (mk_loc $startpos $endpos { unsafe = false; leases; body })) }
-  | UNSAFE WITH leases=separated_nonempty_list(COMMA, memory_operand) body=block { mk_expr $startpos $endpos (With (mk_loc $startpos $endpos { unsafe = true; leases; body })) }
+  | UNSAFE WITH leases=separated_nonempty_list(COMMA, unsafe_memory_operand) body=block { mk_expr $startpos $endpos (With (mk_loc $startpos $endpos { unsafe = true; leases; body })) }
   | AS LT t=haven_type GT LPAREN e=expr RPAREN { mk_expr $startpos $endpos (As (mk_loc $startpos $endpos { target_type = t; inner = e })) }
   | SIZE LT t=haven_type GT { mk_expr $startpos $endpos (SizeType t) }
   | SIZE LPAREN e=expr RPAREN { mk_expr $startpos $endpos (SizeExpr e) }

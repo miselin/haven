@@ -154,9 +154,12 @@ There is no general `unsafe` block or context-manager protocol.
 ```haven
 pub impure fn consume(void* data) -> void; // external C: borrowed for this call
 pub impure fn send(rc Node* p) -> void {
-    unsafe with p as raw { consume(as<void*>(raw)); };
+    unsafe with p as void* raw { consume(raw); };
 }
 ```
+
+The pointer type after `as` is optional in `unsafe with`; omitting it keeps the
+inferred raw pointer type. Either form uses the same scoped lease and cleanup.
 
 Ordinary raw pointers retain C's lifetime and aliasing responsibilities; this is
 not a comprehensive memory-safety system. Native Haven qualified-pointer

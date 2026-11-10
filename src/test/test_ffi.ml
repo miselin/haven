@@ -471,8 +471,8 @@ pub impure fn sut() -> i32 {
   if apply(twice, 21) != 42 { ret 4; };
   if apply(adapter, 256) != 256 { ret 7; };
   let context = rc new! Context;
-  unsafe with context as raw {
-    if visit_rows(receive, as<void*>(raw)) != 0 { ret 8; };
+  unsafe with context as void* raw {
+    if visit_rows(receive, raw) != 0 { ret 8; };
   };
   if context->rows != 2 || context->total != 15 { ret 9; };
   let mut Sample sample = { 251, 42, 1.25 };
