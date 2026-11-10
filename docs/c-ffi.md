@@ -77,10 +77,16 @@ With no suite arguments, the test executable still runs every suite, as does
 ## Representation limits
 
 C `double` maps to `f64`, including callbacks, pointer buffers, and ordinary
-record fields. `long double` remains unsupported because its representation
-varies by target; declarations using it are omitted rather than guessed.
-Use an explicit C wrapper converting to/from `double` when that precision is
-adequate.
+record fields. On Apple AArch64, C `long double` also maps to `f64` after Clang
+verifies matching binary64 size, alignment, precision, and exponent range.
+This includes typedefs, callbacks in both directions, globals, arrays, and
+variadic arguments. It adds no precision beyond `double` on this target.
+For example, `sqrtl` from `math.h` accepts and returns `f64` on Apple Silicon.
+
+On other targets, `long double` remains unsupported; declarations using it
+are omitted rather than guessed. Linux AArch64 commonly uses binary128 and
+x86-64 commonly uses an 80-bit value in 16-byte storage. Use an explicit C
+wrapper converting to/from `double` when that precision is adequate.
 
 C enums import as aliases of their compatible native 8-, 16-, 32-, or 64-bit
 integer type after Clang verifies matching size and alignment. This applies to

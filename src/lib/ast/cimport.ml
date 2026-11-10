@@ -22,6 +22,7 @@ type target_info = {
   pointer_bits : int;
   char_unsigned : bool;
   apple_arm64 : bool;
+  long_double_is_f64 : bool;
   predefined_macro_names : string list;
 }
 
@@ -299,6 +300,33 @@ let load_target_info () =
             | Some value -> int_of_string value
             | None -> failwith ("missing clang macro " ^ name)
           in
+          let apple_arm64 =
+            Option.is_some (get_macro_define "__APPLE__" lines)
+            && (Option.is_some (get_macro_define "__aarch64__" lines)
+               || Option.is_some (get_macro_define "__arm64__" lines))
+          in
+          (* Only this target's long double ABI has been validated. Equal size
+             alone would not prove its precision, range, or record alignment. *)
+          let long_double_is_f64 =
+            apple_arm64
+            &&
+            let probe =
+              run_command_capture ~prog:"clang"
+                ~args:[ "-fsyntax-only"; "-x"; "c"; "-" ]
+                ~stdin:
+                  {|_Static_assert(sizeof(double) == 8 && sizeof(long double) == 8,
+                                   "binary64 size");
+_Static_assert(_Alignof(double) == 8 && _Alignof(long double) == 8,
+               "binary64 alignment");
+_Static_assert(__FLT_RADIX__ == 2 && __DBL_MANT_DIG__ == 53 &&
+               __LDBL_MANT_DIG__ == 53 && __DBL_MIN_EXP__ == -1021 &&
+               __LDBL_MIN_EXP__ == -1021 && __DBL_MAX_EXP__ == 1024 &&
+               __LDBL_MAX_EXP__ == 1024, "binary64 precision and range");
+|}
+                ()
+            in
+            probe.status = Unix.WEXITED 0
+          in
           let info =
             {
               char_bits = find_int "__CHAR_BIT__";
@@ -307,10 +335,8 @@ let load_target_info () =
               long_bits = find_int "__SIZEOF_LONG__" * 8;
               long_long_bits = find_int "__SIZEOF_LONG_LONG__" * 8;
               pointer_bits = find_int "__SIZEOF_POINTER__" * 8;
-              apple_arm64 =
-                Option.is_some (get_macro_define "__APPLE__" lines)
-                && (Option.is_some (get_macro_define "__aarch64__" lines)
-                   || Option.is_some (get_macro_define "__arm64__" lines));
+              apple_arm64;
+              long_double_is_f64;
               char_unsigned =
                 Option.is_some (get_macro_define "__CHAR_UNSIGNED__" lines);
               predefined_macro_names =
@@ -597,6 +623,7 @@ and parse_base_type target_info text =
   | "__builtin_va_list" | "__builtin_ms_va_list" -> CPointer CVoid
   | "float" -> CFloat
   | "double" -> CDouble
+  | "long double" when target_info.long_double_is_f64 -> CDouble
   | "long double" -> CUnsupported text
   | "char" ->
       CInt

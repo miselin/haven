@@ -1,6 +1,11 @@
 open Test_support
 module Llvm_ir = Haven.Ast.Llvm_ir
 
+let long_double_supported () =
+  match String.split_on_char '-' (Llvm_target.Target.default_triple ()) with
+  | ("arm64" | "aarch64") :: components -> List.mem "apple" components
+  | _ -> false
+
 let variadic_source =
   {|
 pub impure fn check_args(i32 marker, *) -> i32;
@@ -552,7 +557,7 @@ typedef long __attribute__int;
 typedef struct { __attribute__int x; __attribute__int y; } AttributeNamePair;
 AttributeNamePair wrong_attribute_name(AttributeNamePair p);
 double wrong_double(double value);
-long double wrong_long_double(long double value);
+long double long_double_api(long double value);
 int wrong_bits(Bits value);
 int wrong_packed(Packed value);
 int wrong_aligned(Aligned value);
@@ -599,7 +604,6 @@ int inspect_packed(Packed *value);
           "wrong_swift";
           "wrong_qualifier_name";
           "wrong_attribute_name";
-          "wrong_long_double";
           "wrong_bits";
           "wrong_packed";
           "wrong_aligned";
@@ -614,6 +618,8 @@ int inspect_packed(Packed *value);
             = Haven.Ast.C_abi.supports_pair32
                 (Llvm_target.Target.default_triple ())))
         [ "pair_argument"; "pair_result"; "pair_callback" ];
+      assert_true "long double representation guard"
+        (List.mem "long_double_api" names = long_double_supported ());
       List.iter
         (fun name ->
           assert_true ("opaque pointer API lost: " ^ name) (List.mem name names))
@@ -766,6 +772,83 @@ int main(void) {
 }
 |}
 
+let run_long_double () =
+  if long_double_supported () then
+    run_native ~name:"long-double"
+      ~header:
+        {|
+typedef long double Extended;
+typedef Extended (*ExtendedCallback)(Extended);
+typedef struct { unsigned char tag; Extended values[2]; float narrow; } ExtendedRecord;
+extern Extended extended_global;
+Extended check_extended(Extended value);
+Extended apply_extended(ExtendedCallback callback, Extended value);
+int check_extended_tail(int marker, ...);
+int mutate_extended(Extended *values);
+int mutate_extended_record(ExtendedRecord *record, unsigned long long haven_size);
+|}
+      ~source:
+        {|
+cimport "api.h";
+cimport "math.h";
+fn shift_extended(Extended value) -> Extended { value + 1.0 }
+pub fn haven_extended(Extended value) -> Extended { value }
+pub impure fn relay_extended(ExtendedCallback callback, Extended value) -> Extended {
+  callback(value)
+}
+pub impure fn sut() -> i32 {
+  let Extended precise = 16777217.0;
+  if check_extended(precise) != 16777218.0 { ret 1; };
+  if apply_extended(shift_extended, precise) != 16777218.0 { ret 2; };
+  if check_extended_tail(7, precise) != 0 { ret 3; };
+  let mut Extended[2] values = { precise, -precise };
+  if mutate_extended(ref values[0]) != 0 || values[1] != 16777219.0 { ret 4; };
+  let mut ExtendedRecord record = { 251, { precise, -precise }, 1.25 };
+  if mutate_extended_record(ref record, size<ExtendedRecord>) != 0 { ret 5; };
+  if record.values[1] != 16777220.0 { ret 6; };
+  if extended_global != 16777217.0 { ret 7; };
+  extended_global = precise + 4.0;
+  if sqrtl(4.0) != 2.0 || size<Extended> != 8 { ret 8; };
+  0
+}
+|}
+      ~harness:
+        {|
+#include "api.h"
+#include <math.h>
+#include <stdarg.h>
+extern int sut(void);
+extern Extended haven_extended(Extended value);
+extern Extended relay_extended(ExtendedCallback callback, Extended value);
+Extended extended_global = 16777217.0L;
+Extended check_extended(Extended value) { return value == 16777217.0L ? value + 1.0L : 0.0L; }
+Extended apply_extended(ExtendedCallback callback, Extended value) { return callback(value); }
+int check_extended_tail(int marker, ...) {
+  va_list ap; va_start(ap, marker);
+  Extended value = va_arg(ap, Extended);
+  va_end(ap); return marker != 7 || value != 16777217.0L;
+}
+int mutate_extended(Extended *values) {
+  if (values[0] != 16777217.0L || values[1] != -16777217.0L) return 1;
+  values[1] = 16777219.0L; return 0;
+}
+int mutate_extended_record(ExtendedRecord *record, unsigned long long haven_size) {
+  if (haven_size != sizeof(*record) || record->tag != 251 ||
+      record->values[0] != 16777217.0L || record->values[1] != -16777217.0L ||
+      record->narrow != 1.25f) return 1;
+  record->values[1] = 16777220.0L; return 0;
+}
+int main(void) {
+  if (haven_extended(16777217.0L) != 16777217.0L ||
+      relay_extended(check_extended, 16777217.0L) != 16777218.0L) return 20;
+  if (!isnan(haven_extended(NAN)) || !isinf(haven_extended(INFINITY)) ||
+      !signbit(haven_extended(-0.0L)) || haven_extended(0x1p-1074L) != 0x1p-1074L) return 21;
+  int result = sut();
+  return result ? result : extended_global != 16777221.0L;
+}
+|}
+      ()
+
 let run () =
   let double_ir =
     Test_llvm_ir.emit_ir
@@ -788,6 +871,7 @@ pub fn narrow(f64 x) -> float { as<float>(x) }
     ];
   run_native ~header:double_header ~name:"double" ~source:double_source
     ~harness:double_harness ();
+  run_long_double ();
   List.iter
     (fun (triple, expected) ->
       assert_true
