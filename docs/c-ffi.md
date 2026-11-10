@@ -15,6 +15,10 @@ the executable.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
+- External C globals. Top-level `const` objects import as immutable `data`,
+  including qualified typedefs, arrays, and constant pointer objects. Other
+  globals import as mutable `state`; `const char *` is a mutable pointer,
+  while `char *const` is an immutable pointer.
 - Complete C enums whose backing integer and ordinary layout Clang can verify,
   including narrow fixed-base enums, signed/unsigned 64-bit values, aliases,
   and implicit enumerators.
@@ -38,13 +42,17 @@ available; casts between incompatible function signatures are rejected.
 Annotate storage passed by reference: use `let mut i32 count = 0;` for a C
 `int*` parameter. An inferred integer binding may have a different width.
 
+Pointee qualifiers are not represented in Haven's raw-pointer types. Taking
+`ref` or casting a pointer does not grant permission to modify C-owned const
+storage. Volatile-qualified global objects are omitted because Haven does not
+emit volatile accesses. Use C accessor functions for volatile storage.
+
 The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
 callbacks, narrow scalar returns in both directions, double precision,
-integer macro types and values, unsigned conversion boundaries, and
-NaN/signed-zero behavior. Run it without
-the slower ownership/native suites:
+external globals, integer macro types and values, unsigned conversion boundaries,
+and NaN/signed-zero behavior. Run it without the slower ownership/native suites:
 
 ```sh
 cd src

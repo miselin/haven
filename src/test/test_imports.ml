@@ -1,5 +1,100 @@
 open Test_support
 
+let check_global_qualifiers () =
+  with_temp_dir "haven-global-qualifiers" (fun root ->
+      write_file
+        (Filename.concat root "api.h")
+        {|
+extern const int frozen;
+extern int counter;
+typedef const int ReadonlyInt;
+typedef ReadonlyInt ReadonlyAlias;
+extern ReadonlyAlias aliased;
+extern const int frozen_values[2];
+extern int values[2];
+typedef struct { int value; } GlobalRecord;
+extern const GlobalRecord frozen_record;
+extern const char *label;
+extern char *const fixed_label;
+typedef int *Pointer;
+extern const Pointer fixed_alias;
+typedef const char *Borrowed;
+extern Borrowed borrowed_alias;
+extern const int *pointers[2];
+extern int *const fixed_pointers[2];
+extern const char *(*callback)(const int *);
+extern const char *(*const fixed_callback)(const int *);
+extern volatile int observed;
+typedef volatile int ObservedInt;
+extern const ObservedInt frozen_observed;
+extern int *volatile observed_pointer;
+|};
+      let path = Filename.concat root "sut.hv" in
+      write_file path "cimport \"api.h\";";
+      let pipeline = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_no_diagnostics "global qualifier typing"
+        pipeline.typing.diagnostics;
+      let globals =
+        List.filter_map
+          (fun (decl : Core.top_decl) ->
+            match decl.value with
+            | Core.VDecl var -> Some (var.value.name.value, var.value.is_mutable)
+            | _ -> None)
+          pipeline.core.program.value.decls
+      in
+      List.iter
+        (fun (name, mutable_) ->
+          assert_true
+            ("C global constness: " ^ name)
+            (List.assoc_opt name globals = Some mutable_))
+        [
+          ("frozen", false);
+          ("counter", true);
+          ("aliased", false);
+          ("frozen_values", false);
+          ("values", true);
+          ("frozen_record", false);
+          ("label", true);
+          ("fixed_label", false);
+          ("fixed_alias", false);
+          ("borrowed_alias", true);
+          ("pointers", true);
+          ("fixed_pointers", false);
+          ("callback", true);
+          ("fixed_callback", false);
+        ];
+      List.iter
+        (fun name ->
+          assert_true
+            ("volatile global must remain omitted: " ^ name)
+            (not (List.mem_assoc name globals)))
+        [ "observed"; "frozen_observed"; "observed_pointer" ];
+      List.iter
+        (fun (name, assignment) ->
+          write_file path
+            (Printf.sprintf
+               "cimport \"api.h\"; pub impure fn rejected() -> void { %s; }"
+               assignment);
+          let rejected =
+            Analysis.Pipeline.run_cst (Haven.Parser.parse_file path)
+          in
+          assert_diagnostic_category "const global assignment category"
+            Analysis.Semantic rejected.semantic.diagnostics;
+          assert_any_diagnostic_message_contains
+            "const global assignment wording"
+            ("assignment to immutable binding " ^ name)
+            rejected.semantic.diagnostics)
+        [
+          ("frozen", "frozen = 7");
+          ("aliased", "aliased = 7");
+          ("frozen_values", "frozen_values[0] = 7");
+          ("frozen_record", "frozen_record.value = 7");
+          ("fixed_label", "fixed_label = nil");
+          ("fixed_alias", "fixed_alias = nil");
+          ("fixed_pointers", "fixed_pointers[0] = nil");
+          ("fixed_callback", "fixed_callback = nil");
+        ])
+
 let check_enum_guards () =
   with_temp_dir "haven-enum-guards" (fun root ->
       write_file
@@ -155,6 +250,7 @@ ModeAgain *inspect_mode(void);
     ]
 
 let run () =
+  check_global_qualifiers ();
   check_enum_guards ();
   with_temp_dir "haven-import" (fun root ->
       let lib_dir = Filename.concat root "lib" in

@@ -205,6 +205,14 @@ typedef int (*Visit)(void *context, int columns, char **values, char **names);
 int visit_rows(Visit callback, void *context);
 typedef struct { unsigned char tag; int value; float fraction; } Sample;
 int check_sample(Sample *sample);
+extern const int frozen_global;
+typedef const int ReadonlyInt;
+extern ReadonlyInt aliased_global;
+extern const int frozen_values[2];
+extern const Sample frozen_sample;
+extern int counter_global;
+extern const char *borrowed_global;
+extern char *const fixed_global;
 |}
 
 let pointer_source =
@@ -242,6 +250,12 @@ pub impure fn sut() -> i32 {
   let mut Sample sample = { 251, 42, 1.25 };
   if check_sample(ref sample) != 0 { ret 5; };
   if sample.value != 73 { ret 6; };
+  if frozen_global != 42 || aliased_global != -117 { ret 10; };
+  if frozen_values[0] != 7 || frozen_values[1] != 251 { ret 11; };
+  if fixed_global[0] != 102 { ret 12; };
+  if frozen_sample.tag != 251 || frozen_sample.value != 73 { ret 13; };
+  counter_global = frozen_global;
+  borrowed_global = fixed_global;
   0
 }
 |}
@@ -251,6 +265,13 @@ let pointer_harness =
 #include "api.h"
 #include <stddef.h>
 extern int sut(void);
+const int frozen_global = 42;
+ReadonlyInt aliased_global = -117;
+const int frozen_values[2] = { 7, 251 };
+const Sample frozen_sample = { 251, 73, 1.25f };
+int counter_global = 0;
+const char *borrowed_global = "borrowed";
+char *const fixed_global = "fixed";
 int get_value(int **out) { static int value = 1234; *out = &value; return 0; }
 unsigned char *get_bytes(void) { static unsigned char value[] = {251, 0}; return value; }
 int apply(Transform transform, int value) { return transform(value); }
@@ -266,7 +287,10 @@ int check_sample(Sample *sample) {
   sample->value = 73;
   return 0;
 }
-int main(void) { return sut(); }
+int main(void) {
+  int result = sut();
+  return result ? result : counter_global != 42 || borrowed_global != fixed_global;
+}
 |}
 
 let enum_header =

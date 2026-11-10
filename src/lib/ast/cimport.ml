@@ -47,7 +47,7 @@ type c_decl =
       return_type : c_type;
       vararg : bool;
     }
-  | CVarDecl of { name : string; ty : c_type }
+  | CVarDecl of { name : string; ty : c_type; is_const : bool }
   | CConstDecl of { name : string; ty : c_type; value : string }
 
 type result = { decls : Cst.top_decl list; diagnostics : diagnostic list }
@@ -473,6 +473,35 @@ let has_unsupported_c_syntax text =
          "aarch64_sve_pcs";
        ]
 
+let object_has_qualifier qualifier json =
+  let text =
+    match yojson_member_opt "type" json with
+    | Some ty -> (
+        match yojson_string_opt "desugaredQualType" ty with
+        | Some text -> text
+        | None -> Option.value ~default:"" (yojson_string_opt "qualType" ty))
+    | None -> ""
+  in
+  let text = remove_gnu_attributes text in
+  (* A callback's return and parameter qualifiers do not qualify its pointer.
+     Arrays inherit their element qualification; an ordinary pointer only
+     inherits qualifiers after its outermost '*'. *)
+  let text =
+    match split_call_suffix text with
+    | Some (before, _) when ends_with ~suffix:"(*)" (remove_qualifiers before)
+      ->
+        before
+    | _ -> text
+  in
+  let qualifiers =
+    match String.rindex_opt text '*' with
+    | Some index -> String.sub text (index + 1) (String.length text - index - 1)
+    | None -> text
+  in
+  qualifiers
+  |> String.map (fun ch -> if c_identifier_char ch then ch else ' ')
+  |> String.split_on_char ' ' |> List.mem qualifier
+
 let rec parse_c_type target_info text =
   let text = text |> remove_qualifiers |> trim in
   if String.equal text "" then failwith "empty C type"
@@ -683,8 +712,10 @@ let render_decl = function
       in
       Printf.sprintf "pub impure fn %s(%s) -> %s;" name params
         (c_type_to_haven return_type)
-  | CVarDecl { name; ty } ->
-      Printf.sprintf "pub state %s %s;" (c_type_to_haven ty) name
+  | CVarDecl { name; ty; is_const } ->
+      Printf.sprintf "pub %s %s %s;"
+        (if is_const then "data" else "state")
+        (c_type_to_haven ty) name
   | CConstDecl { name; ty; value } ->
       Printf.sprintf "pub data %s %s = %s;" (c_type_to_haven ty) name value
 
@@ -862,10 +893,18 @@ let decls_of_node target_info node_by_id enum_infos blocked_enums json =
         else
           try
             let ty_text = Option.value ~default:"" (qual_type json) in
-            if has_unsupported_c_syntax ty_text then []
+            if
+              has_unsupported_c_syntax ty_text
+              || object_has_qualifier "volatile" json
+            then []
             else
               let ty = parse_c_type target_info ty_text in
-              if is_renderable_type ty then [ CVarDecl { name; ty } ] else []
+              if is_renderable_type ty then
+                [
+                  CVarDecl
+                    { name; ty; is_const = object_has_qualifier "const" json };
+                ]
+              else []
           with Failure _ -> [])
     | "TypedefDecl" -> (
         if String.equal name "" || not (is_valid_identifier name) then []
