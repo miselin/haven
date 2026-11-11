@@ -689,6 +689,7 @@ let abi_type t ~result resolved =
   match abi_coercion t ~result resolved with
   | C_abi.Identity -> llvm_type_of_resolved t resolved
   | C_abi.I64 -> i64_type t
+  | C_abi.I64_pair -> Llvm.array_type (i64_type t) 2
   | C_abi.Double_array count -> Llvm.array_type (double_type t) count
 
 let abi_function_type t ~intrinsic params ret vararg =
@@ -702,7 +703,7 @@ let abi_function_type t ~intrinsic params ret vararg =
 let pack_abi_value t ?(result = false) resolved value =
   if abi_coercion t ~result resolved = C_abi.Identity then value
   else
-    (* Both exact classes have no padding and equal logical/physical sizes.
+    (* The supported classes have no padding and equal logical/physical sizes.
        The physical scratch type is at least as aligned as the logical one. *)
     let physical = abi_type t ~result resolved in
     let slot = build_alloca t physical "abi.pack" in

@@ -6,7 +6,7 @@ let supports_aggregates triple =
   | _ -> false
 
 type field = Integer of int | Double | Record of field list | Other
-type coercion = Identity | I64 | Double_array of int
+type coercion = Identity | I64 | I64_pair | Double_array of int
 
 type plan = {
   argument : coercion;
@@ -23,6 +23,8 @@ let aggregate_plan triple fields =
     match fields with
     | [ Integer 32; Integer 32 ] ->
         Some { argument = I64; result = I64; size = 8L; align = 4 }
+    | [ Integer 64; Integer 64 ] ->
+        Some { argument = I64_pair; result = I64_pair; size = 16L; align = 8 }
     | [ Double; Double ] ->
         Some
           {

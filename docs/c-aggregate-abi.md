@@ -1,17 +1,21 @@
 # C aggregate ABI lowering
 
-## Implemented boundary: Apple AArch64 geometry records
+## Implemented boundary: Apple AArch64 integer and geometry records
 
 The by-value record classes are intentionally exact:
 
 ```c
 typedef struct { int x; unsigned int y; } Pair32;
+typedef struct { long location; long length; } Int64Pair;
 typedef struct { double x; double y; } DoublePair;
 typedef struct { DoublePair origin; DoublePair size; } Rect;
 ```
 
 Pair32 has two **direct, unqualified** 32-bit integer fields, ordinary layout,
 size eight bytes, alignment four bytes. Either signedness is allowed.
+Int64Pair has two unqualified 64-bit integer fields, ordinary layout, size
+sixteen bytes, alignment eight bytes. Either signedness is allowed, including
+mixed signed/unsigned fields. This covers the SDK's `CFRange`.
 DoublePair has two unqualified binary64 fields, ordinary layout, size sixteen
 bytes, alignment eight bytes. Clang's target macros and LLVM's native target
 must both identify Apple AArch64 before `cimport` admits these classes. The
@@ -22,11 +26,12 @@ in 32 bytes with eight-byte alignment. This covers the SDK's `CGRect`, whose
 fields are `CGPoint` and `CGSize`. A `size` record field is accepted
 contextually, without making `size` an ordinary identifier.
 
-Integer field typedefs remain excluded. Double field typedefs require an
-unmodified Clang type-node chain ending at builtin `double`, including every
-redeclaration of each referenced typedef. This admits the SDK's `CGFloat`, and
-therefore `CGPoint`, `CGSize`, and `CGVector`. Qualified, attributed, vector, and
-tag-conflicting aliases do not prove this class. The importer's general alias
+32-bit integer field typedefs remain excluded. Double and 64-bit integer field
+typedefs require an unmodified Clang type-node chain ending at the corresponding
+builtin scalar, including every redeclaration of each referenced typedef. This admits the SDK's `CGFloat`, and
+therefore `CGPoint`, `CGSize`, and `CGVector`, as well as `CFIndex` in `CFRange`.
+Qualified, attributed, vector, and tag-conflicting aliases do not prove these
+classes. The importer's general alias
 handling can lose alignment and compiler-vector information; desugared type
 spelling alone is insufficient. Verified enum storage does not admit enum
 fields to these classes. Unmodified record-name aliases are supported.
@@ -43,6 +48,7 @@ selects separate physical argument and result types:
 | Class | Argument | Result |
 |---|---|---|
 | Pair32 | `i64` | `i64` |
+| Int64Pair | `[2 x i64]` | `[2 x i64]` |
 | DoublePair | `[2 x double]` | ordinary two-double record |
 | Rect | `[4 x double]` | ordinary nested record |
 
@@ -58,14 +64,15 @@ This is a universal rule for the supported shapes, including internal Haven
 functions. Import-only rewriting would be unsound because a function pointer
 can lose its declaration provenance. LLVM intrinsic signatures are untouched.
 
-Pack/unpack uses a temporary with the physical type's alignment. All three
+Pack/unpack uses a temporary with the physical type's alignment. All four
 shapes have no padding and equal logical/physical sizes, so this does not
 overread a shorter allocation. Identity results need no conversion.
 Broadening the rule to “small structs” is not safe.
 
 **Rebuild all dependent Haven object files.** Older compilers used raw LLVM
-aggregate signatures for Pair32, two-double Haven records, and nested pair
-records. Their interfaces are not binary-compatible with the corrected rules.
+aggregate signatures for Pair32, two-64-bit-integer records, two-double Haven
+records, and nested pair records. Their interfaces are not binary-compatible
+with the corrected rules.
 
 ## Validation
 
@@ -91,9 +98,16 @@ The CGRect harness checks the SDK's actual nested record layout and uses
 directions, an argument that spills after five floating arguments, variadic
 tails, constructor arguments, and exact negative-zero/NaN payloads.
 
-IR checks require the physical `i64` and asymmetric HFA signatures. Separate
-import negatives cover packed/aligned records, typedef-hidden alignment,
-qualified and tag-conflicting double aliases, modified record-name aliases,
+The CoreFoundation harness imports the actual SDK `CFRange` and calls
+`CFStringFind` (record result) and `CFStringCompareWithOptions` (record argument).
+It checks callbacks in both directions, internal/indirect and constructor calls,
+variadic tails, and a record after seven integer arguments followed by another
+integer. Values beyond 32 bits, negative signed fields, and high-bit unsigned
+fields in mixed and unsigned-only records check the complete payload.
+
+IR checks require the physical `i64`, `[2 x i64]`, and asymmetric HFA signatures.
+Separate import negatives cover packed/aligned records, typedef-hidden alignment,
+qualified and tag-conflicting scalar aliases, modified record-name aliases,
 enums, compiler vectors, float/mixed fields, other nesting, and other sizes.
 
 Executable validation currently covers macOS Apple Silicon. The tests assert
@@ -108,11 +122,13 @@ struct signature is insufficient:
 
 ```c
 typedef struct { int x, y; } Pair;
+typedef struct { long location, length; } Int64Pair;
 typedef struct { double x, y; } Hfa;
 typedef struct { Hfa origin, size; } Rect;
 typedef struct { double x; int y; } Mixed;
 typedef struct { long long x, y, z; } Large;
 Pair pair(Pair p) { return p; }
+Int64Pair int64_pair(Int64Pair p) { return p; }
 Hfa hfa(Hfa p) { return p; }
 Rect rect(Rect r) { return r; }
 Mixed mixed(Mixed p) { return p; }
@@ -122,6 +138,7 @@ Large large(Large p) { return p; }
 | Shape | Apple AArch64 | x86-64 Darwin / Linux |
 |---|---|---|
 | Pair | `i64 (i64)` | `i64 (i64)` |
+| Int64Pair | `[2 x i64]` return/argument | `{i64,i64}` return, two scalar arguments |
 | Hfa | record return, `[2 x double]` argument | `{double,double}` return, two scalar arguments |
 | Rect | record return, `[4 x double]` argument | hidden `sret` result, `byval` pointer argument |
 | Mixed | `[2 x i64]` return/argument | `{double,i32}` return, split scalar arguments |

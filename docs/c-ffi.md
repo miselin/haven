@@ -128,7 +128,7 @@ explicit integer types for these cases.
 
 Rebuild objects exposing C enum types: earlier compilers assumed signed C
 `int`, which can have a different physical ABI and record layout. Enum fields
-remain excluded from the Pair32 aggregate-by-value class below.
+remain excluded from the integer aggregate-by-value classes below.
 
 Unions, bitfields, flexible-array members, and explicitly packed/aligned
 records cannot be represented as ordinary Haven structs. They remain opaque:
@@ -136,11 +136,15 @@ pointer-taking APIs can be imported, but by-value APIs and field access are
 unavailable. Use C accessor functions or a wrapper instead. The same applies
 to records containing unsupported field types.
 
-Ordinary C records can be used through pointers. On Apple AArch64, three exact
+Ordinary C records can be used through pointers. On Apple AArch64, four exact
 classes also support by-value parameters and returns:
 
 - **Pair32:** two direct 32-bit unqualified C integer fields, with ordinary
   8-byte size and 4-byte alignment. Signed and unsigned fields may be mixed.
+- **Int64Pair:** two unqualified 64-bit C integer fields, with ordinary
+  16-byte size and 8-byte alignment. Signed and unsigned fields may be mixed.
+  Plain integer typedef chains verified from Clang's type nodes are supported,
+  including `CFIndex`. CoreFoundation `CFRange` therefore imports by value.
 - **DoublePair:** two unqualified binary64 fields, with ordinary 16-byte size
   and 8-byte alignment. Plain-double typedef chains verified from Clang's type
   nodes are supported, including the SDK's `CGFloat`. CoreGraphics `CGPoint`,
@@ -149,7 +153,7 @@ classes also support by-value parameters and returns:
   8-byte alignment. CoreGraphics `CGRect` imports by value. Its `size` field
   is accessible as a record field even though `size` is also a Haven keyword.
 
-Integer field typedefs, qualified or modified double aliases, enum fields,
+32-bit integer field typedefs, qualified or modified scalar aliases, enum fields,
 nested records of other shapes, vectors, special alignment/packing, and all
 other shapes remain excluded. In particular, `CGAffineTransform` is not
 admitted by these rules. Other targets still reject all C aggregate-by-value
@@ -158,7 +162,8 @@ imports.
 This rule is applied consistently to Haven internal/public functions,
 callbacks, lifecycle arguments, and variadic tails, not just direct C calls.
 Rebuild all Haven objects using these interfaces: Pair32 now uses a single
-64-bit physical value, and two-double records use an LLVM double-array argument
+64-bit physical value, Int64Pair uses a two-element 64-bit integer array for
+arguments and results, and two-double records use an LLVM double-array argument
 with an ordinary record result. Nested pair records use a four-double array
 argument and ordinary record result. See
 [C aggregate ABI lowering](c-aggregate-abi.md) for evidence, tests, and the

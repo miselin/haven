@@ -1047,9 +1047,9 @@ let render_source decls =
   in
   String.concat "\n\n" (List.map render_decl (forward_decls @ decls))
 
-(* Only a plain typedef chain to the builtin double type can prove an HFA
-   field. Desugared spelling alone loses qualifiers, alignment and vectors. *)
-let plain_double_aliases nodes node_by_id =
+(* Only plain typedef chains can prove scalar aggregate fields. Desugared
+   spelling alone loses qualifiers, alignment and vectors. *)
+let plain_scalar_aliases target_info nodes node_by_id =
   (* A later attributed redeclaration invalidates an earlier plain proof,
      including aliases that still reference the earlier declaration's ID. *)
   let typedefs = Hashtbl.create 128 in
@@ -1068,32 +1068,46 @@ let plain_double_aliases nodes node_by_id =
         List.mem (node_kind node) [ "RecordDecl"; "EnumDecl" ])
     |> List.map node_name
   in
-  let rec plain_double seen node =
+  let rec plain_scalar seen node =
     let children = yojson_list "inner" node in
     match (node_kind node, children) with
-    | "BuiltinType", [] -> qual_type node = Some "double"
-    | "TypedefDecl", _ ->
-        (not (List.mem (node_name node) tag_names))
-        && List.for_all
-             (fun decl ->
-               match yojson_list "inner" decl with
-               | [ child ] -> plain_double seen child
-               | _ -> false)
-             (Hashtbl.find typedefs (node_name node))
-    | ("ElaboratedType" | "ParenType"), [ child ] -> plain_double seen child
+    | "BuiltinType", [] -> (
+        match qual_type node with
+        | Some "double" -> Some C_abi.Double
+        | Some text -> (
+            match parse_c_type target_info text with
+            | CInt (_, 64) -> Some (C_abi.Integer 64)
+            | _ -> None)
+        | None -> None)
+    | "TypedefDecl", _ -> (
+        if List.mem (node_name node) tag_names then None
+        else
+          let fields =
+            List.map
+              (fun decl ->
+                match yojson_list "inner" decl with
+                | [ child ] -> plain_scalar seen child
+                | _ -> None)
+              (Hashtbl.find typedefs (node_name node))
+          in
+          match fields with
+          | Some field :: rest when List.for_all (( = ) (Some field)) rest ->
+              Some field
+          | _ -> None)
+    | ("ElaboratedType" | "ParenType"), [ child ] -> plain_scalar seen child
     | "TypedefType", _ -> (
         match yojson_member_opt "decl" node with
         | Some decl when not (List.mem (node_id decl) seen) ->
-            Option.fold ~none:false
-              ~some:(plain_double (node_id decl :: seen))
+            Option.bind
               (Hashtbl.find_opt node_by_id (node_id decl))
-        | _ -> false)
-    | _ -> false
+              (plain_scalar (node_id decl :: seen))
+        | _ -> None)
+    | _ -> None
   in
   List.filter_map
     (fun node ->
-      if node_kind node = "TypedefDecl" && plain_double [] node then
-        Some (node_name node)
+      if node_kind node = "TypedefDecl" then
+        Option.map (fun field -> (node_name node, field)) (plain_scalar [] node)
       else None)
     nodes
 
@@ -1131,7 +1145,7 @@ let modified_record_aliases nodes =
 
 (* LLVM aggregate values are not C ABI signatures. Keep unsupported records
    usable through pointers; admit only the explicitly proven classes. *)
-let prune_unsupported_function_abis ~allow_aggregates ~double_aliases
+let prune_unsupported_function_abis ~allow_aggregates ~scalar_aliases
     ~modified_record_aliases decls =
   let aliases =
     List.filter_map
@@ -1146,7 +1160,8 @@ let prune_unsupported_function_abis ~allow_aggregates ~double_aliases
   let abi_scalar_field = function
     | CInt (_, bits) -> C_abi.Integer bits
     | CDouble -> C_abi.Double
-    | CNamed name when List.mem name double_aliases -> C_abi.Double
+    | CNamed name ->
+        Option.value ~default:C_abi.Other (List.assoc_opt name scalar_aliases)
     | _ -> C_abi.Other
   in
   let abi_field = function
@@ -1960,7 +1975,8 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                       Int.compare left right)
                   |> List.map snd
                   |> prune_unsupported_function_abis
-                       ~double_aliases:(plain_double_aliases nodes node_by_id)
+                       ~scalar_aliases:
+                         (plain_scalar_aliases target_info nodes node_by_id)
                        ~modified_record_aliases:(modified_record_aliases nodes)
                        ~allow_aggregates:
                          (target_info.apple_arm64

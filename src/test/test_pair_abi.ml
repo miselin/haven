@@ -286,6 +286,115 @@ int main(void) {
 }
 |}
 
+let range_header =
+  {|
+#include <CoreFoundation/CFString.h>
+typedef CFRange (*RangeFunction)(CFRange);
+CFRange c_range(CFRange r);
+CFRange apply_range(RangeFunction callback, CFRange r);
+CFRange c_stack(long a,long b,long c,long d,long e,long f,long g,CFRange r,long after);
+int range_tail(int marker, ...);
+CFStringRef range_text(void);
+CFStringRef range_needle(void);
+typedef unsigned long UnsignedIndex;
+typedef UnsignedIndex UnsignedChain;
+typedef struct { CFIndex location; UnsignedChain bits; } Mixed64;
+typedef struct { UnsignedChain first; UnsignedIndex second; } Unsigned64;
+Mixed64 c_mixed(Mixed64 r);
+Unsigned64 c_unsigned(Unsigned64 r);
+|}
+
+let range_source =
+  {|
+cimport "api.h";
+fn adjust_range(CFRange r) -> CFRange { { r.location + 1, r.length - 2 } }
+pub fn haven_range(CFRange r) -> CFRange {
+  if r.location < 0 { ret adjust_range(r); };
+  adjust_range(r)
+}
+pub impure fn haven_apply(RangeFunction callback, CFRange r) -> CFRange { callback(r) }
+pub fn haven_stack(i64 a,i64 b,i64 c,i64 d,i64 e,i64 f,i64 g,CFRange r,i64 after) -> CFRange {
+  { r.location + a+b+c+d+e+f+g, r.length + after }
+}
+pub fn haven_mixed(Mixed64 r) -> Mixed64 { r }
+pub fn haven_unsigned(Unsigned64 r) -> Unsigned64 { r }
+type RangeOwner = struct { CFRange value; };
+extend RangeOwner with {
+  construct(CFRange r) { self->value = r; }
+}
+pub impure fn sut() -> i32 {
+  let CFRange r = { -20015998343868, 20015998343868 };
+  let a = c_range(r);
+  if a.location != r.location + 1 || a.length != r.length - 2 { ret 1; };
+  let b = apply_range(haven_range,r);
+  if b.location != a.location || b.length != a.length { ret 2; };
+  let c = haven_apply(c_range,r);
+  if c.location != a.location || c.length != a.length { ret 3; };
+  let d = c_stack(1,2,3,4,5,6,7,r,31);
+  if d.location != r.location + 28 || d.length != r.length + 31 { ret 4; };
+  if range_tail(7,r,r,31) != 0 { ret 5; };
+  let owner = rc new! RangeOwner(r);
+  if owner->value.location != r.location || owner->value.length != r.length { ret 6; };
+  let RangeFunction callback = haven_range;
+  let e = callback(r);
+  if e.location != a.location || e.length != a.length { ret 7; };
+  let found = CFStringFind(range_text(),range_needle(),0);
+  if found.location != 3 || found.length != 6 { ret 8; };
+  if CFStringCompareWithOptions(range_text(),range_needle(),found,0) != 0 { ret 9; };
+  let u64 bits = (as<u64>(0xfedcba98) << 32) | as<u64>(0x76543210);
+  let Mixed64 mixed = { r.location, bits };
+  let m = c_mixed(mixed);
+  if m.location != r.location || m.bits != bits { ret 10; };
+  let Unsigned64 unsigned = { bits, bits >> 1 };
+  let u = c_unsigned(unsigned);
+  if u.first != bits || u.second != bits >> 1 { ret 11; };
+  0
+}
+|}
+
+let range_harness =
+  {|
+#include "api.h"
+#include <stdarg.h>
+#include <stdint.h>
+_Static_assert(sizeof(CFRange) == 16 && _Alignof(CFRange) == 8, "CFRange layout");
+extern int sut(void);
+extern CFRange haven_range(CFRange);
+extern CFRange haven_apply(RangeFunction,CFRange);
+extern CFRange haven_stack(long,long,long,long,long,long,long,CFRange,long);
+extern Mixed64 haven_mixed(Mixed64);
+extern Unsigned64 haven_unsigned(Unsigned64);
+CFRange c_range(CFRange r) { ++r.location; r.length-=2; return r; }
+CFRange apply_range(RangeFunction callback, CFRange r) { return callback(r); }
+CFRange c_stack(long a,long b,long c,long d,long e,long f,long g,CFRange r,long after) {
+  r.location+=a+b+c+d+e+f+g; r.length+=after; return r;
+}
+int range_tail(int marker, ...) {
+  va_list args; va_start(args,marker);
+  CFRange r=va_arg(args,CFRange), s=va_arg(args,CFRange);
+  long after=va_arg(args,long); va_end(args);
+  return marker != 7 || r.location != -20015998343868L || r.length != 20015998343868L ||
+    s.location != r.location || s.length != r.length || after != 31;
+}
+CFStringRef range_text(void) { return CFSTR("abcneedlezzz"); }
+CFStringRef range_needle(void) { return CFSTR("needle"); }
+Mixed64 c_mixed(Mixed64 r) { return r; }
+Unsigned64 c_unsigned(Unsigned64 r) { return r; }
+int main(void) {
+  CFRange r={-20015998343868L,20015998343868L};
+  CFRange a=haven_range(r), b=haven_apply(c_range,r);
+  if (a.location != r.location+1 || a.length != r.length-2 ||
+      b.location != a.location || b.length != a.length) return 21;
+  CFRange c=haven_stack(1,2,3,4,5,6,7,r,31);
+  if (c.location != r.location+28 || c.length != r.length+31) return 22;
+  Mixed64 m=haven_mixed((Mixed64){r.location,UINT64_C(0xfedcba9876543210)});
+  Unsigned64 u=haven_unsigned((Unsigned64){m.bits,m.bits>>1});
+  if (m.location != r.location || m.bits != UINT64_C(0xfedcba9876543210) ||
+      u.first != m.bits || u.second != m.bits>>1) return 23;
+  return sut();
+}
+|}
+
 let run () =
   List.iter
     (fun target ->
@@ -307,6 +416,7 @@ let run () =
             (aggregate_plan target fields = None))
         [
           [ Integer 32; Integer 32 ];
+          [ Integer 64; Integer 64 ];
           [ Double; Double ];
           [ Record [ Double; Double ]; Record [ Double; Double ] ];
         ])
@@ -318,6 +428,8 @@ let run () =
     [
       [ Integer 64 ];
       [ Integer 16; Integer 32 ];
+      [ Integer 32; Integer 64 ];
+      [ Integer 64; Integer 64; Integer 64 ];
       [ Other; Other ];
       [ Integer 32; Integer 32; Integer 32 ];
       [ Double ];
@@ -365,4 +477,17 @@ pub fn identity(Nested value) -> Nested { value }
     Test_ffi.run_native ~header:rect_header ~name:"cgrect" ~source:rect_source
       ~harness:rect_harness
       ~link_args:[ "-framework"; "CoreGraphics" ]
+      ();
+    let ir =
+      Test_llvm_ir.emit_ir
+        {|
+type Int64Pair = struct { i64 location; u64 bits; };
+pub fn identity(Int64Pair value) -> Int64Pair { value }
+|}
+    in
+    assert_true "Int64Pair physical signature"
+      (string_contains ir "define [2 x i64] @identity([2 x i64]");
+    Test_ffi.run_native ~header:range_header ~name:"cfrange"
+      ~source:range_source ~harness:range_harness
+      ~link_args:[ "-framework"; "CoreFoundation" ]
       ())
