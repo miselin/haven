@@ -12,6 +12,8 @@ the executable.
   definitions, and direct/indirect calls: Apple AArch64 and x86 SysV extend
   at the call boundary; Linux AArch64 leaves extension to the callee.
 - Raw pointers, nested pointers, and pointer-to-pointer output parameters.
+- Fixed-array typedefs, including nested indexing through array and pointer
+  aliases such as FFTW's `fftw_complex` (`double[2]`).
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
@@ -309,6 +311,30 @@ one scope, so cleanup also runs on an early return. Do not store a managed raw
 lease in a stream across calls: the synchronous lease-call contract does not
 allow C to retain that pointer. Neither portion allocates arrays from a runtime
 size.
+
+[`examples/ffi/fftw_filter.hv`](../examples/ffi/fftw_filter.hv) removes a
+high-frequency interference tone from 1,024 real samples using FFTW's forward
+and inverse transforms. It imports `fftw_complex` as an array typedef and
+accesses its real and imaginary components with `spectrum[bin][0]` and
+`spectrum[bin][1]`. Use an existing FFTW installation with its development
+headers and double-precision library. For Homebrew:
+
+```sh
+haven examples/ffi/fftw_filter.hv -I /opt/homebrew/opt/fftw/include \
+  --Xl -L/opt/homebrew/opt/fftw/lib --Xl -lfftw3 -o /tmp/haven-fftw-filter
+/tmp/haven-fftw-filter
+```
+
+On Linux, adjust the paths and add `--Xl -lm`. Success prints the measured
+amplitudes, 0.75 and 0.2, then the maximum reconstruction error, checked below
+0.000000000001. The example also checks guard elements after each buffer.
+
+FFTW's real transform stores 513 complex bins; the negative-frequency half is
+implicit. The example zeroes bins above 16 and divides the inverse output by
+1,024 because FFTW does not normalize it. Both plans use `FFTW_ESTIMATE`.
+Plans retain their buffer pointers across calls, so these buffers are fixed
+stack arrays, not managed raw leases. Deferred plan destruction runs before
+the arrays leave scope, including on early returns.
 
 [`examples/ffi/cairo_landscape.hv`](../examples/ffi/cairo_landscape.hv) renders a
 1200 × 900 ridgeline poster to PNG using Cairo's public API. Haven computes the
