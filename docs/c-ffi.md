@@ -362,3 +362,24 @@ Cairo owns its surfaces, drawing contexts and patterns. The example uses raw
 pointers and `defer` to release each reference, including Cairo's nonnull error
 objects. The context is destroyed before its surface. Setting a source retains
 the pattern, so releasing the local pattern reference after drawing is safe.
+
+[`examples/ffi/fftw_cairo_spectrogram.hv`](../examples/ffi/fftw_cairo_spectrogram.hv)
+combines FFTW and Cairo to render a spectrogram of a synthetic chirp and two
+steady tones. With existing Homebrew installations of both libraries:
+
+```sh
+haven examples/ffi/fftw_cairo_spectrogram.hv --O2 \
+  -I /opt/homebrew/opt/fftw/include \
+  -I /opt/homebrew/opt/cairo/include/cairo \
+  --Xl -L/opt/homebrew/opt/fftw/lib --Xl -lfftw3 \
+  --Xl -L/opt/homebrew/opt/cairo/lib --Xl -lcairo \
+  -o /tmp/haven-spectrogram
+/tmp/haven-spectrogram /tmp/haven-spectrogram.png
+```
+
+The optional argument selects the PNG path; the default is
+`haven-spectrogram.png`. The program checks the measured chirp peaks at three
+times and both stationary-tone amplitudes before writing its 1200 × 850 image.
+The horizontal axis shows each window's start time, the vertical axis shows
+frequency from 0 to 3,072 Hz, and color shows amplitude from -75 to 0 dBFS.
+On Linux, adjust the library paths and add `--Xl -lm`.

@@ -1,0 +1,147 @@
+// Windowed FFT analysis of a deterministic chirp and two steady tones.
+// See docs/c-ffi.md for build and run commands.
+cimport "fftw3.h";
+cimport "cairo.h";
+cimport "math.h";
+cimport "stdio.h";
+
+pub impure fn main(i32 argc, cstr[1]* argv) -> i32 {
+    let cstr output = if argc > 1 { argv[1][0] } else { "haven-spectrogram.png" };
+    let mut f64[1024] samples = zero;
+    let mut fftw_complex[513] spectrum = zero;
+    let plan = fftw_plan_dft_r2c_1d(1024, ref samples[0], ref spectrum[0], FFTW_ESTIMATE);
+    if plan == nil { ret 1; };
+    defer fftw_destroy_plan(plan);
+
+    let surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1200, 850);
+    defer cairo_surface_destroy(surface);
+    if cairo_surface_status(surface) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) {
+        printf("surface: %s\n", cairo_status_to_string(cairo_surface_status(surface)));
+        ret 2;
+    };
+    let cr = cairo_create(surface);
+    defer cairo_destroy(cr);
+    if cairo_status(cr) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) {
+        printf("context: %s\n", cairo_status_to_string(cairo_status(cr)));
+        ret 2;
+    };
+
+    cairo_set_source_rgb(cr, 0.035, 0.055, 0.095);
+    cairo_paint(cr);
+    // 48 Hann-windowed transforms; 8,192 samples/s, 1,024 samples/window,
+    // 256 samples/hop. Each FFT bin is 8 Hz, and each column starts 31.25 ms
+    // after the previous one. Display 0–3,072 Hz (bins 0–384).
+    iter each frame of 0:47 {
+        iter each i of 0:1023 {
+            let f64 t = as<f64>(frame * 256 + i) / 8192.0;
+            let f64 window = 0.5 - 0.5 * cos(2.0 * M_PI * as<f64>(i) / 1023.0);
+            let f64 chirp = 0.60 * sin(2.0 * M_PI * (256.0 * t + 384.0 * t * t));
+            let f64 low = 0.25 * sin(2.0 * M_PI * 512.0 * t);
+            let f64 high = 0.18 * sin(2.0 * M_PI * 2048.0 * t);
+            samples[i] = window * (chirp + low + high);
+        };
+        fftw_execute(plan);
+        if frame == 24 {
+            let f64 low_amplitude = sqrt(spectrum[64][0] * spectrum[64][0] +
+                spectrum[64][1] * spectrum[64][1]) / 255.75;
+            let f64 high_amplitude = sqrt(spectrum[256][0] * spectrum[256][0] +
+                spectrum[256][1] * spectrum[256][1]) / 255.75;
+            if fabs(low_amplitude - 0.25) > 0.01 || fabs(high_amplitude - 0.18) > 0.01 { ret 5; };
+            printf("steady tones: 512 Hz = %.3f, 2048 Hz = %.3f\n", low_amplitude, high_amplitude);
+        };
+        if frame == 0 || frame == 24 || frame == 47 {
+            let mut i32 peak_bin = 0;
+            let mut f64 peak_power = 0.0;
+            iter each bin of 16:191 {
+                let f64 re = spectrum[bin][0];
+                let f64 im = spectrum[bin][1];
+                let f64 power = re * re + im * im;
+                if power > peak_power {
+                    peak_power = power;
+                    peak_bin = bin;
+                };
+            };
+            let f64 expected = 256.0 + 768.0 * as<f64>(frame * 256 + 511.5) / 8192.0;
+            let f64 measured = as<f64>(peak_bin * 8);
+            if fabs(measured - expected) > 24.0 { ret 6; };
+            printf("chirp at %.3f s: peak %.0f Hz (expected %.1f Hz)\n",
+                as<f64>(frame * 256) / 8192.0, measured, expected);
+        };
+        iter each bin of 0:384 {
+            // The Hann coherent gain is 511.5. A bin-centered unit sine
+            // therefore has magnitude about 255.75 in the positive spectrum.
+            let f64 re = spectrum[bin][0];
+            let f64 im = spectrum[bin][1];
+            let f64 amplitude = sqrt(re * re + im * im) / 255.75;
+            let f64 db = 20.0 * log10(amplitude + 0.000000000001);
+            let mut f64 level = (db + 75.0) / 75.0;
+            if level < 0.0 { level = 0.0; };
+            if level > 1.0 { level = 1.0; };
+            if level < 0.5 {
+                let f64 q = level * 2.0;
+                cairo_set_source_rgb(cr, 0.055 + 0.075 * q, 0.10 + 0.28 * q, 0.19 + 0.39 * q);
+            } else {
+                let f64 q = (level - 0.5) * 2.0;
+                cairo_set_source_rgb(cr, 0.13 + 0.86 * q, 0.38 + 0.39 * q, 0.58 - 0.21 * q);
+            };
+            let f64 x = 96.0 + as<f64>(frame) * 22.0;
+            let f64 y = 735.0 - as<f64>(bin + 1) * 1.6;
+            cairo_rectangle(cr, x, y, 22.0, 1.6);
+            cairo_fill(cr);
+        };
+    };
+
+    cairo_set_line_width(cr, 1.0);
+    cairo_set_source_rgba(cr, 0.85, 0.91, 0.96, 0.20);
+    iter each tick of 0:6 {
+        let f64 y = 735.0 - as<f64>(tick) * 102.4;
+        cairo_move_to(cr, 96.0, y);
+        cairo_line_to(cr, 1152.0, y);
+        cairo_stroke(cr);
+    };
+    iter each tick of 0:3 {
+        let f64 x = 96.0 + as<f64>(tick) * 352.0;
+        cairo_move_to(cr, x, 120.6);
+        cairo_line_to(cr, x, 735.0);
+        cairo_stroke(cr);
+    };
+
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_source_rgb(cr, 0.91, 0.95, 0.98);
+    cairo_set_font_size(cr, 34.0);
+    cairo_move_to(cr, 96.0, 69.0);
+    cairo_show_text(cr, "SPECTRAL FIELD");
+    cairo_set_font_size(cr, 15.0);
+    cairo_set_source_rgb(cr, 0.58, 0.76, 0.84);
+    cairo_move_to(cr, 98.0, 96.0);
+    cairo_show_text(cr, "CHIRP 256 Hz + 768 Hz/s  /  TONES 512 + 2048 Hz");
+    cairo_move_to(cr, 96.0, 784.0); cairo_show_text(cr, "WINDOW START (s)");
+    cairo_move_to(cr, 96.0, 762.0); cairo_show_text(cr, "0.00");
+    cairo_move_to(cr, 437.0, 762.0); cairo_show_text(cr, "0.50");
+    cairo_move_to(cr, 789.0, 762.0); cairo_show_text(cr, "1.00");
+    cairo_move_to(cr, 1120.0, 762.0); cairo_show_text(cr, "1.50");
+    cairo_move_to(cr, 96.0, 813.0);
+    cairo_show_text(cr, "8,192 samples/s   /   1,024-sample Hann window   /   256-sample hop   /   8 Hz/bin   /   color: -75 to 0 dBFS");
+    cairo_set_font_size(cr, 13.0);
+    cairo_move_to(cr, 42.0, 739.0); cairo_show_text(cr, "0");
+    cairo_move_to(cr, 39.0, 636.6); cairo_show_text(cr, "512");
+    cairo_move_to(cr, 32.0, 534.2); cairo_show_text(cr, "1024");
+    cairo_move_to(cr, 32.0, 431.8); cairo_show_text(cr, "1536");
+    cairo_move_to(cr, 32.0, 329.4); cairo_show_text(cr, "2048");
+    cairo_move_to(cr, 32.0, 227.0); cairo_show_text(cr, "2560");
+    cairo_move_to(cr, 32.0, 124.6); cairo_show_text(cr, "3072");
+    cairo_move_to(cr, 42.0, 110.0); cairo_show_text(cr, "Hz");
+
+    let cairo_status_t status = cairo_status(cr);
+    if status != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) {
+        printf("drawing: %s\n", cairo_status_to_string(status));
+        ret 3;
+    };
+    let cairo_status_t written = cairo_surface_write_to_png(surface, output);
+    if written != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) {
+        printf("%s: %s\n", output, cairo_status_to_string(written));
+        ret 4;
+    };
+    printf("wrote %s (1200 x 850)\n", output);
+    0
+}
