@@ -1,0 +1,59 @@
+// Requires the zlib development headers and library.
+// haven examples/ffi/zlib.hv --Xl -lz -o /tmp/haven-zlib
+cimport "zlib.h";
+cimport "stdio.h";
+
+pub impure fn main() -> i32 {
+    let mut source = gc new u8[1024];
+    let compressed = rc new u8[2048];
+    let mut restored = gc new u8[1025];
+    if source == nil || compressed == nil || restored == nil { ret 1; };
+    // Includes every byte value, starts with NUL and ends with 255, not NUL.
+    iter each i of 0:1023 { source[i] = as<u8>(i % 256); };
+    restored[1024] = 173;
+
+    // Haven allocation counts are fixed; check the C bound against our capacity.
+    let uLong source_size = 1024;
+    let uLong bound = compressBound(source_size);
+    if bound > 2048 { ret 2; };
+    let mut uLongf compressed_size = 1;
+    let mut uLongf restored_size = 1023;
+    let mut i32 status = Z_OK;
+    unsafe with source as u8* input, compressed as u8* output {
+        // zlib borrows both buffers only until each call returns.
+        status = compress2(output, ref compressed_size, input, source_size, Z_BEST_COMPRESSION);
+        if status != Z_BUF_ERROR { ret 3; };
+        compressed_size = bound;
+        status = compress2(output, ref compressed_size, input, source_size, Z_BEST_COMPRESSION);
+        if status != Z_OK || compressed_size == 0 || compressed_size > bound { ret 4; };
+    };
+
+    unsafe with compressed as u8* input, restored as u8* output {
+        status = uncompress(output, ref restored_size, input, compressed_size);
+        if status != Z_BUF_ERROR { ret 5; };
+        // A failed call may change the output length. Reset capacity before retry.
+        restored_size = source_size;
+        status = uncompress(output, ref restored_size, input, compressed_size);
+        if status != Z_OK || restored_size != source_size { ret 6; };
+    };
+    iter each i of 0:1023 { if restored[i] != source[i] { ret 7; }; };
+    if restored[1024] != 173 { ret 8; };
+
+    unsafe with compressed as u8* input, restored as u8* output {
+        // Reject an invalid zlib header rather than treating it as empty output.
+        let mut u8* bytes = input;
+        let u8 header = bytes[0];
+        bytes[0] = 0;
+        restored_size = source_size;
+        status = uncompress(output, ref restored_size, input, compressed_size);
+        bytes[0] = header;
+        if status != Z_DATA_ERROR { ret 9; };
+        // Spare output room distinguishes a missing trailer from a full buffer.
+        restored_size = 1025;
+        status = uncompress(output, ref restored_size, input, compressed_size - 1);
+        if status != Z_DATA_ERROR { ret 10; };
+    };
+    printf("round trip: %lu -> %lu -> %lu bytes\n", source_size, compressed_size, source_size);
+    printf("rejected: short compression/output buffers, corrupt/truncated streams\n");
+    0
+}

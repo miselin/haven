@@ -260,6 +260,39 @@ number=7 text=hello
 cancelled: rows=1, total=7
 ```
 
+[`examples/ffi/zlib.hv`](../examples/ffi/zlib.hv) compresses and decompresses
+1,024 binary bytes using zlib. The payload contains every byte value, including
+embedded NULs and high-bit bytes, and has no NUL terminator. Use existing zlib
+development headers and the library (both are included in the macOS SDK):
+
+```sh
+haven examples/ffi/zlib.hv --Xl -lz -o /tmp/haven-zlib
+/tmp/haven-zlib
+```
+
+Success exits with status zero and prints the compressed byte count, for example:
+
+```text
+round trip: 1024 -> 286 -> 1024 bytes
+rejected: short compression/output buffers, corrupt/truncated streams
+```
+
+The source and restored bytes live in GC allocations; the compressed bytes live
+in an RC allocation. Typed `unsafe with ... as u8*` leases pin the GC payloads
+and retain all owners during each synchronous zlib call. zlib does not retain
+these pointers. Haven releases the leases and managed owners on early returns
+as well as success; zlib manages its internal temporary allocations.
+
+Lengths are byte counts, never C-string lengths. The example checks
+`compressBound` against a fixed allocation capacity, uses imported `uLong` and
+`uLongf` storage for C's length parameters, and passes the returned compressed
+length to `uncompress`. Before retrying a failed call it resets the destination
+capacity. It checks every restored byte and an untouched guard byte, then
+rejects undersized destinations, a corrupt header and a truncated stream.
+Allocated Haven arrays have no language-visible length or automatic bounds
+checks, so the example tracks capacities explicitly. It demonstrates bounded
+buffer calls, not streaming zlib or allocation from a runtime size.
+
 [`examples/ffi/cairo_landscape.hv`](../examples/ffi/cairo_landscape.hv) renders a
 1200 × 900 ridgeline poster to PNG using Cairo's public API. Haven computes the
 ridge paths; Cairo handles gradients, clipping, antialiasing, text and PNG
