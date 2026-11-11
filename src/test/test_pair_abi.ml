@@ -463,6 +463,117 @@ int main(void) {
 }
 |}
 
+let affine_header =
+  {|
+#include <CoreGraphics/CGAffineTransform.h>
+typedef CGAffineTransform (*TransformFunction)(CGAffineTransform, signed char, unsigned char);
+CGAffineTransform c_transform(CGAffineTransform t, signed char dx, unsigned char dy);
+CGAffineTransform apply_transform(TransformFunction callback, CGAffineTransform t, signed char dx, unsigned char dy);
+CGAffineTransform c_stack(int a,int b,int c,int d,int e,int f,int g,int h,CGAffineTransform t,signed char after);
+int transform_tail(int marker, ...);
+CGAffineTransform c_special(void);
+int transform_bits(CGAffineTransform t);
+|}
+
+let affine_source =
+  {|
+cimport "api.h";
+fn adjust_transform(CGAffineTransform t, i8 dx, u8 dy) -> CGAffineTransform {
+  { t.a, t.b, t.c, t.d, t.tx + as<f64>(dx), t.ty + as<f64>(dy) }
+}
+pub fn haven_identity(CGAffineTransform t) -> CGAffineTransform { t }
+pub fn haven_transform(CGAffineTransform t, i8 dx, u8 dy) -> CGAffineTransform {
+  if dx < 0 { ret adjust_transform(t,dx,dy); };
+  adjust_transform(t,dx,dy)
+}
+pub impure fn haven_apply(TransformFunction callback, CGAffineTransform t, i8 dx, u8 dy) -> CGAffineTransform {
+  callback(t,dx,dy)
+}
+pub fn haven_stack(i32 a,i32 b,i32 c,i32 d,i32 e,i32 f,i32 g,i32 h,CGAffineTransform t,i8 after) -> CGAffineTransform {
+  { t.a, t.b, t.c, t.d, t.tx + as<f64>(a+b+c+d+e+f+g+h), t.ty + as<f64>(after) }
+}
+type TransformOwner = struct { CGAffineTransform value; };
+extend TransformOwner with {
+  construct(CGAffineTransform t) { self->value = t; }
+}
+pub impure fn sut() -> i32 {
+  let t = CGAffineTransformMake(2.0,0.0,0.0,3.0,10.0,-4.0);
+  let CGPoint p = { 2.0, 3.0 };
+  let q = CGPointApplyAffineTransform(p,t);
+  if q.x != 14.0 || q.y != 5.0 { ret 1; };
+  let inverse = CGAffineTransformInvert(t);
+  let restored = CGPointApplyAffineTransform(q,inverse);
+  if restored.x != p.x || restored.y != p.y { ret 2; };
+  let a = c_transform(t,-5,251);
+  if a.tx != 5.0 || a.ty != 247.0 || t.tx != 10.0 || t.ty != -4.0 { ret 3; };
+  let b = apply_transform(haven_transform,t,-5,251);
+  if b.tx != a.tx || b.ty != a.ty { ret 4; };
+  let c = haven_apply(c_transform,t,-5,251);
+  if c.tx != a.tx || c.ty != a.ty { ret 5; };
+  let d = c_stack(1,2,3,4,5,6,7,8,t,-5);
+  if d.tx != 46.0 || d.ty != -9.0 { ret 6; };
+  if transform_tail(7,t,t,-5) != 0 { ret 7; };
+  let owner = rc new! TransformOwner(t);
+  if !CGAffineTransformEqualToTransform(owner->value,t) { ret 8; };
+  let TransformFunction callback = haven_transform;
+  let e = callback(t,5,251);
+  if e.tx != 15.0 || e.ty != 247.0 { ret 9; };
+  if transform_bits(haven_identity(c_special())) != 0 { ret 10; };
+  0
+}
+|}
+
+let affine_harness =
+  {|
+#include "api.h"
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+_Static_assert(sizeof(CGAffineTransform) == 48 && _Alignof(CGAffineTransform) == 8,
+               "CGAffineTransform layout");
+extern int sut(void);
+extern CGAffineTransform haven_identity(CGAffineTransform);
+extern CGAffineTransform haven_transform(CGAffineTransform,signed char,unsigned char);
+extern CGAffineTransform haven_apply(TransformFunction,CGAffineTransform,signed char,unsigned char);
+extern CGAffineTransform haven_stack(int,int,int,int,int,int,int,int,CGAffineTransform,signed char);
+CGAffineTransform c_transform(CGAffineTransform t,signed char dx,unsigned char dy) {
+  t.tx += dx; t.ty += dy; return t;
+}
+CGAffineTransform apply_transform(TransformFunction callback,CGAffineTransform t,signed char dx,unsigned char dy) {
+  return callback(t,dx,dy);
+}
+CGAffineTransform c_stack(int a,int b,int c,int d,int e,int f,int g,int h,CGAffineTransform t,signed char after) {
+  t.tx += a+b+c+d+e+f+g+h; t.ty += after; return t;
+}
+int transform_tail(int marker, ...) {
+  va_list args; va_start(args,marker);
+  CGAffineTransform t=va_arg(args,CGAffineTransform), u=va_arg(args,CGAffineTransform);
+  int after=va_arg(args,int); va_end(args);
+  return marker != 7 || t.a != 2.0 || t.d != 3.0 || t.tx != 10.0 || t.ty != -4.0 ||
+    memcmp(&t,&u,sizeof t) || after != -5;
+}
+CGAffineTransform c_special(void) {
+  const uint64_t bits[6] = {UINT64_C(0x8000000000000000),UINT64_C(0x7ff8000012345678),
+    UINT64_C(0x3ff0000000000000),UINT64_C(0xbff0000000000000),
+    UINT64_C(0x7ff8000087654321),UINT64_C(0x8000000000000000)};
+  CGAffineTransform t; memcpy(&t,bits,sizeof t); return t;
+}
+int transform_bits(CGAffineTransform t) {
+  CGAffineTransform expected=c_special(); return memcmp(&t,&expected,sizeof t);
+}
+int main(void) {
+  CGAffineTransform t=CGAffineTransformMake(2,0,0,3,10,-4);
+  CGAffineTransform a=haven_transform(t,-5,251);
+  if (a.tx != 5.0 || a.ty != 247.0 || t.tx != 10.0 || t.ty != -4.0) return 11;
+  CGAffineTransform b=haven_apply(c_transform,t,-5,251);
+  if (!CGAffineTransformEqualToTransform(a,b)) return 12;
+  CGAffineTransform c=haven_stack(1,2,3,4,5,6,7,8,t,-5);
+  if (c.tx != 46.0 || c.ty != -9.0) return 13;
+  if (transform_bits(haven_identity(c_special()))) return 14;
+  return sut();
+}
+|}
+
 let run () =
   List.iter
     (fun target ->
@@ -487,6 +598,7 @@ let run () =
           [ Integer 64; Integer 64 ];
           [ Double; Double ];
           [ Double; Double; Double; Double ];
+          [ Double; Double; Double; Double; Double; Double ];
           [ Record [ Double; Double ]; Record [ Double; Double ] ];
         ])
     [ "aarch64-unknown-linux-gnu"; "x86_64-apple-darwin" ];
@@ -505,6 +617,8 @@ let run () =
       [ Double; Integer 32 ];
       [ Double; Double; Double ];
       [ Double; Double; Double; Double; Double ];
+      [ Double; Double; Double; Double; Double; Double; Double ];
+      [ Double; Double; Double; Double; Double; Integer 64 ];
       [ Record [ Double; Double ] ];
       [ Record [ Integer 32; Integer 32 ]; Record [ Double; Double ] ];
     ];
@@ -570,6 +684,21 @@ pub fn identity(Rectangle value) -> Rectangle { value }
     in
     assert_true "four-double physical signature"
       (string_contains ir "@identity([4 x double]");
+    let ir =
+      Test_llvm_ir.emit_ir
+        {|
+type Transform = struct { f64 a; f64 b; f64 c; f64 d; f64 tx; f64 ty; };
+pub fn identity(Transform value, i8 flag) -> Transform { value }
+|}
+    in
+    assert_true "indirect result physical signature"
+      (string_contains ir "define void @identity(ptr sret([6 x double]) align 8");
+    assert_true "hidden result shifts narrow argument attributes"
+      (string_contains ir ", ptr %1, i8 signext %2)");
+    Test_ffi.run_native ~header:affine_header ~name:"cgaffinetransform"
+      ~source:affine_source ~harness:affine_harness
+      ~link_args:[ "-O2"; "-framework"; "CoreGraphics" ]
+      ();
     let pkgconfig variable =
       try
         let result =

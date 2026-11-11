@@ -6,7 +6,7 @@ let supports_aggregates triple =
   | _ -> false
 
 type field = Integer of int | Double | Record of field list | Other
-type coercion = Identity | I64 | I64_pair | Double_array of int
+type coercion = Identity | I64 | I64_pair | Double_array of int | Indirect
 
 type plan = {
   argument : coercion;
@@ -15,8 +15,8 @@ type plan = {
   align : int;
 }
 
-(* Each supported logical value still occupies one LLVM argument. HFA arguments
-   and results differ, even though their in-memory representation is identical. *)
+(* Each logical parameter occupies one LLVM argument. Indirect results instead
+   use a hidden sret parameter; HFA results retain their logical type. *)
 let aggregate_plan triple fields =
   if not (supports_aggregates triple) then None
   else
@@ -41,6 +41,8 @@ let aggregate_plan triple fields =
             size = 32L;
             align = 8;
           }
+    | [ Double; Double; Double; Double; Double; Double ] ->
+        Some { argument = Indirect; result = Indirect; size = 48L; align = 8 }
     | [ Record [ Double; Double ]; Record [ Double; Double ] ] ->
         Some
           {

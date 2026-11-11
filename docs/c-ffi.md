@@ -136,7 +136,7 @@ pointer-taking APIs can be imported, but by-value APIs and field access are
 unavailable. Use C accessor functions or a wrapper instead. The same applies
 to records containing unsupported field types.
 
-Ordinary C records can be used through pointers. On Apple AArch64, four exact
+Ordinary C records can be used through pointers. On Apple AArch64, these exact
 classes also support by-value parameters and returns:
 
 - **Pair32:** two direct 32-bit unqualified C integer fields, with ordinary
@@ -149,14 +149,18 @@ classes also support by-value parameters and returns:
   and 8-byte alignment. Plain-double typedef chains verified from Clang's type
   nodes are supported, including the SDK's `CGFloat`. CoreGraphics `CGPoint`,
   `CGSize`, and `CGVector` therefore import by value.
+- **DoubleQuad:** four unqualified binary64 fields, with ordinary 32-byte
+  size and 8-byte alignment. This covers Cairo's `cairo_rectangle_t`.
+- **Transform:** six unqualified binary64 fields, with ordinary 48-byte size
+  and 8-byte alignment. CoreGraphics `CGAffineTransform` imports by value,
+  including framework functions returning transforms and taking transforms.
 - **Rect:** two direct DoublePair records, with ordinary 32-byte size and
   8-byte alignment. CoreGraphics `CGRect` imports by value. Its `size` field
   is accessible as a record field even though `size` is also a Haven keyword.
 
 32-bit integer field typedefs, qualified or modified scalar aliases, enum fields,
 nested records of other shapes, vectors, special alignment/packing, and all
-other shapes remain excluded. In particular, `CGAffineTransform` is not
-admitted by these rules. Other targets still reject all C aggregate-by-value
+other shapes remain excluded. Other targets still reject all C aggregate-by-value
 imports.
 
 This rule is applied consistently to Haven internal/public functions,
@@ -164,8 +168,10 @@ callbacks, lifecycle arguments, and variadic tails, not just direct C calls.
 Rebuild all Haven objects using these interfaces: Pair32 now uses a single
 64-bit physical value, Int64Pair uses a two-element 64-bit integer array for
 arguments and results, and two-double records use an LLVM double-array argument
-with an ordinary record result. Nested pair records use a four-double array
-argument and ordinary record result. See
+with an ordinary record result. Nested pair records and flat four-double records
+use a four-double array argument and ordinary record result. Six-double records use a private argument
+copy passed by pointer and a hidden result pointer, consistently including
+callbacks and indirect calls. See
 [C aggregate ABI lowering](c-aggregate-abi.md) for evidence, tests, and the
 roadmap for broader support. Manually declaring a foreign function
 does not verify that its signature matches the C declaration.

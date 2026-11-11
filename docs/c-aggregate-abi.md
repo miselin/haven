@@ -1,6 +1,6 @@
 # C aggregate ABI lowering
 
-## Implemented boundary: Apple AArch64 integer and geometry records
+## Implemented boundary: Apple AArch64 integer and graphics records
 
 The by-value record classes are intentionally exact:
 
@@ -9,6 +9,8 @@ typedef struct { int x; unsigned int y; } Pair32;
 typedef struct { long location; long length; } Int64Pair;
 typedef struct { double x; double y; } DoublePair;
 typedef struct { DoublePair origin; DoublePair size; } Rect;
+typedef struct { double x, y, width, height; } DoubleQuad;
+typedef struct { double a, b, c, d, tx, ty; } Transform;
 ```
 
 Pair32 has two **direct, unqualified** 32-bit integer fields, ordinary layout,
@@ -25,6 +27,12 @@ Rect has two ordinary, directly named DoublePair records, giving four doubles
 in 32 bytes with eight-byte alignment. This covers the SDK's `CGRect`, whose
 fields are `CGPoint` and `CGSize`. A `size` record field is accepted
 contextually, without making `size` an ordinary identifier.
+
+DoubleQuad has four ordinary binary64 fields in 32 bytes with eight-byte
+alignment, covering Cairo's `cairo_rectangle_t`. Transform has six ordinary
+binary64 fields in 48 bytes with eight-byte alignment, covering CoreGraphics
+`CGAffineTransform`. It exceeds the four-element HFA limit, so arguments are
+passed as pointers to private copies and results use a hidden `sret` pointer.
 
 32-bit integer field typedefs remain excluded. Double and 64-bit integer field
 typedefs require an unmodified Clang type-node chain ending at the corresponding
@@ -51,6 +59,8 @@ selects separate physical argument and result types:
 | Int64Pair | `[2 x i64]` | `[2 x i64]` |
 | DoublePair | `[2 x double]` | ordinary two-double record |
 | Rect | `[4 x double]` | ordinary nested record |
+| DoubleQuad | `[4 x double]` | ordinary four-double record |
+| Transform | pointer to private copy | hidden `sret([6 x double])` pointer, `void` result |
 
 Every regular function boundary consumes this plan:
 
@@ -64,15 +74,20 @@ This is a universal rule for the supported shapes, including internal Haven
 functions. Import-only rewriting would be unsound because a function pointer
 can lose its declaration provenance. LLVM intrinsic signatures are untouched.
 
-Pack/unpack uses a temporary with the physical type's alignment. All four
+Pack/unpack uses a temporary with the physical type's alignment. The direct
 shapes have no padding and equal logical/physical sizes, so this does not
 overread a shorter allocation. Identity results need no conversion.
-Broadening the rule to “small structs” is not safe.
+Indirect parameters are loaded into local logical storage at entry. The hidden
+result pointer precedes ordinary LLVM parameters and carries `sret` and
+8-byte alignment attributes on declarations and direct/indirect calls. Narrow
+integer parameter attributes account for this extra parameter. The `sret`
+attribute tells AArch64 to use its dedicated result register, leaving ordinary
+argument registers available. Broadening the rule to “small structs” is not safe.
 
 **Rebuild all dependent Haven object files.** Older compilers used raw LLVM
 aggregate signatures for Pair32, two-64-bit-integer records, two-double Haven
-records, and nested pair records. Their interfaces are not binary-compatible
-with the corrected rules.
+records, nested pair records, and flat four- or six-double records. Their
+interfaces are not binary-compatible with the corrected rules.
 
 ## Validation
 
@@ -105,7 +120,17 @@ variadic tails, and a record after seven integer arguments followed by another
 integer. Values beyond 32 bits, negative signed fields, and high-bit unsigned
 fields in mixed and unsigned-only records check the complete payload.
 
-IR checks require the physical `i64`, `[2 x i64]`, and asymmetric HFA signatures.
+The transform harness imports the actual SDK `CGAffineTransform` and calls
+`CGAffineTransformMake`, `CGAffineTransformInvert`,
+`CGAffineTransformEqualToTransform`, and `CGPointApplyAffineTransform`. It checks
+hidden results and indirect arguments through internal calls, callbacks in both
+directions, constructors, variadic tails, and arguments after eight integers.
+Narrow signed/unsigned arguments after the hidden result test attribute indices,
+and negative-zero/NaN payloads check all 48 bytes. C callees modify their argument
+copies while the Haven caller's original value remains unchanged.
+
+IR checks require the physical `i64`, `[2 x i64]`, asymmetric HFA signatures,
+and typed hidden results with correctly indexed narrow argument attributes.
 Separate import negatives cover packed/aligned records, typedef-hidden alignment,
 qualified and tag-conflicting scalar aliases, modified record-name aliases,
 enums, compiler vectors, float/mixed fields, other nesting, and other sizes.
@@ -151,9 +176,10 @@ tests on those targets.
 ### Further expansion
 
 The current plans retain one physical LLVM value per logical argument and
-have no hidden return parameters. Shapes requiring split arguments, padding,
-indirect results, or ABI attributes need a richer plan consumed by both call
-emission and function entry/exit, including callbacks and lifecycle calls.
+support hidden results for the exact six-double class. Shapes requiring split
+arguments, padding, or other indirect/attribute rules need a richer plan consumed
+by both call emission and function entry/exit, including callbacks and lifecycle
+calls.
 Use authoritative source layouts rather than reconstructing C layout from
 lossy imported aliases, and add native differential C harnesses per target
 and shape. Unsupported imports stay omitted rather than receiving guessed
