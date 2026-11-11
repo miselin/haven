@@ -259,3 +259,30 @@ completed: rows=2, total=15
 number=7 text=hello
 cancelled: rows=1, total=7
 ```
+
+[`examples/ffi/cairo_landscape.hv`](../examples/ffi/cairo_landscape.hv) renders a
+1200 × 900 ridgeline poster to PNG using Cairo's public API. Haven computes the
+ridge paths; Cairo handles gradients, clipping, antialiasing, text and PNG
+encoding. It uses the imported `cairo_rectangle_t` by value and checks Cairo's
+status codes. This example currently requires macOS Apple Silicon, the verified
+target for that record ABI, and an existing Cairo installation with PNG support.
+For a Homebrew Cairo installation:
+
+```sh
+haven examples/ffi/cairo_landscape.hv --O2 \
+  -I /opt/homebrew/opt/cairo/include/cairo \
+  --Xl -L/opt/homebrew/opt/cairo/lib --Xl -lcairo \
+  -o /tmp/haven-cairo-landscape
+/tmp/haven-cairo-landscape /tmp/haven-landscape.png
+```
+
+Adjust the include and library paths for other installations. The optional
+argument selects the output path; without it, the program writes
+`haven-landscape.png` in the current directory. Success prints the path and
+image dimensions. Drawing or file errors print Cairo's error message and exit
+with status one.
+
+Cairo owns its surfaces, drawing contexts and patterns. The example uses raw
+pointers and `defer` to release each reference, including Cairo's nonnull error
+objects. The context is destroyed before its surface. Setting a source retains
+the pattern, so releasing the local pattern reference after drawing is safe.
