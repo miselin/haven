@@ -88,6 +88,24 @@ let macro_header =
 #include <stdint.h>
 #include <stddef.h>
 #include <math.h>
+enum { __FfiOption = 4, FfiNextOption };
+enum { FfiSelf = 7 };
+#define FfiSelf FfiSelf
+enum { __FfiMinimum = (-9223372036854775807LL - 1) };
+enum { __FfiMaximum = 0xffffffffffffffffULL };
+enum : unsigned char { __FfiByteEnum = 251 };
+enum { FfiShadowed = 1 };
+#define FfiShadowed __LINE__
+enum { FfiPastedL = 9 };
+#define FFI_ENUM_ALIAS __FfiOption
+#define FFI_ENUM_FLAGS (FFI_ENUM_ALIAS | (FfiNextOption << 4))
+#define FFI_ENUM_FUNCTION FFI_COMBINE(__FfiOption, FfiNextOption)
+#define FFI_ENUM_MIN __FfiMinimum
+#define FFI_ENUM_MAX __FfiMaximum
+#define FFI_ENUM_BYTE __FfiByteEnum
+#define FFI_ENUM_PROMOTED (FFI_ENUM_BYTE + 1)
+#define FFI_ENUM_SHADOW FfiShadowed
+#define FFI_ENUM_PASTED FFI_PASTE_SUFFIX(FfiPasted)
 typedef unsigned char FfiByte;
 typedef uint64_t FfiMask;
 typedef struct { uint8_t tag; uint64_t value; } FfiLayout;
@@ -206,6 +224,9 @@ int check_strings(const char *version, const char *escaped, const char *joined,
                   const char *bytes, const char *empty);
 int check_floating_constants(double exponent, float rounded, double hex,
                              double tiny, float signed_zero, double pi, double e);
+int check_enum_macros(int alias, int flags, int function, int self,
+                      long long minimum, unsigned long long maximum,
+                      unsigned char byte, int promoted);
 |}
 
 let run_macros () =
@@ -264,6 +285,10 @@ let run_macros () =
           "FFI_CONTEXT";
           "FFI_DIVZERO";
           "FFI_BAD_SHIFT";
+          "FFI_ENUM_SHADOW";
+          "FfiShadowed";
+          "FFI_ENUM_PASTED";
+          "__FfiOption";
           "__FFI_BASE";
           "_LP64";
           "match";
@@ -299,6 +324,14 @@ let run_macros () =
           ("FFI_MIN", Haven.Token.Signed, 64);
           ("FFI_CALL", Haven.Token.Signed, 32);
           ("FFI_NESTED", Haven.Token.Signed, 32);
+          ("FFI_ENUM_ALIAS", Haven.Token.Signed, 32);
+          ("FFI_ENUM_FLAGS", Haven.Token.Signed, 32);
+          ("FFI_ENUM_FUNCTION", Haven.Token.Signed, 32);
+          ("FfiSelf", Haven.Token.Signed, 32);
+          ("FFI_ENUM_MIN", Haven.Token.Signed, 64);
+          ("FFI_ENUM_MAX", Haven.Token.Unsigned, 64);
+          ("FFI_ENUM_BYTE", Haven.Token.Unsigned, 8);
+          ("FFI_ENUM_PROMOTED", Haven.Token.Signed, 32);
           ("FFI_MAX", Haven.Token.Unsigned, 64);
           ("FFI_FORWARDED_MAX", Haven.Token.Signed, 64);
           ("INTMAX_MIN", Haven.Token.Signed, 64);
@@ -359,7 +392,7 @@ let run_macros () =
         Analysis.Semantic rejected.semantic.diagnostics;
       assert_any_diagnostic_message_contains "floating macro assignment wording"
         "assignment to immutable binding M_PI" rejected.semantic.diagnostics);
-  run_native ~header:macro_header ~name:"macros"
+  run_native ~compiler:"clang" ~header:macro_header ~name:"macros"
     ~source:
       {|
 cimport "api.h";
@@ -367,6 +400,9 @@ pub impure fn sut() -> i32 {
   if FFI_UNSIGNED / 2 != 2147483647 { ret 1; };
   if FFI_FORWARDED_MAX != INTMAX_MAX { ret 2; };
   if FFI_TYPED_CALL != FFI_CAST_MAX { ret 3; };
+  if check_enum_macros(FFI_ENUM_ALIAS, FFI_ENUM_FLAGS, FFI_ENUM_FUNCTION,
+                       FfiSelf, FFI_ENUM_MIN, FFI_ENUM_MAX,
+                       FFI_ENUM_BYTE, FFI_ENUM_PROMOTED) != 0 { ret 7; };
   if check_strings(FFI_STRING, FFI_ESCAPED, FFI_CONCAT,
                    FFI_STRING_BYTES, FFI_STRING_EMPTY) != 0 { ret 5; };
   if check_floating_constants(FFI_FLOAT, FFI_FLOAT32, FFI_FLOAT_HEX,
@@ -385,6 +421,14 @@ pub impure fn sut() -> i32 {
 #include "api.h"
 #include <string.h>
 extern int sut(void);
+int check_enum_macros(int alias, int flags, int function, int self,
+                      long long minimum, unsigned long long maximum,
+                      unsigned char byte, int promoted) {
+  return alias != FFI_ENUM_ALIAS || flags != FFI_ENUM_FLAGS
+      || function != FFI_ENUM_FUNCTION || self != FfiSelf
+      || minimum != FFI_ENUM_MIN || maximum != FFI_ENUM_MAX
+      || byte != FFI_ENUM_BYTE || promoted != FFI_ENUM_PROMOTED;
+}
 int check_strings(const char *version, const char *escaped, const char *joined,
                   const char *bytes, const char *empty) {
   return memcmp(version, FFI_STRING, sizeof(FFI_STRING))
@@ -423,6 +467,25 @@ int check_typed_constants(unsigned char byte, signed char negative,
 int main(void) { return sut(); }
 |}
     ()
+
+let run_clocks () =
+  run_native ~name:"clocks"
+    ~source:
+      {|
+cimport "time.h";
+pub impure fn sut() -> i32 {
+  let mut timespec now = { 0, 0 };
+  let mut timespec resolution = { 0, 0 };
+  if clock_gettime(CLOCK_REALTIME, ref now) != 0 || now.tv_sec <= 0 { ret 1; };
+  if clock_gettime(CLOCK_MONOTONIC, ref now) != 0 || now.tv_sec < 0 ||
+     now.tv_nsec < 0 || now.tv_nsec >= 1000000000 { ret 2; };
+  if clock_getres(CLOCK_MONOTONIC, ref resolution) != 0 ||
+     resolution.tv_sec < 0 || resolution.tv_nsec < 0 ||
+     resolution.tv_nsec >= 1000000000 { ret 3; };
+  0
+}
+|}
+    ~harness:"extern int sut(void); int main(void) { return sut(); }" ()
 
 let pointer_header =
   {|
@@ -1159,6 +1222,7 @@ pub fn narrow(f64 x) -> float { as<float>(x) }
   run_native ~name:"narrow" ~source:narrow_source ~harness:narrow_harness ();
   run_variadic ();
   run_macros ();
+  run_clocks ();
   run_native ~header:pointer_header ~name:"pointers" ~source:pointer_source
     ~harness:pointer_harness ();
   run_native ~compiler:"clang" ~header:enum_header ~name:"enums"

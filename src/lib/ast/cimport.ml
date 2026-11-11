@@ -1469,10 +1469,10 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
    In particular, context-dependent builtins must not become constants at the
    generated probe's location. Function macros may paste integer suffixes, but
    not construct identifiers that could hide such a dependency. Known type
-   names and record tags permit casts and sizeof; active macros still take
-   precedence. Clang can evaluate a record's size even when Haven cannot expose
-   its fields or pass it by value. *)
-let integer_macro_names ~type_names definitions =
+   names, record tags, and enum constants permit casts, sizeof, and enum-based
+   expressions; active macros still take precedence. Private enumerators may
+   back public macros without themselves becoming exported bindings. *)
+let integer_macro_names ~type_names ~enum_names definitions =
   let definitions = List.to_seq definitions |> Hashtbl.of_seq in
   let checked = Hashtbl.create 64 in
   let type_names =
@@ -1510,7 +1510,11 @@ let integer_macro_names ~type_names definitions =
                  && uses_paste (name :: active) token)
   in
   let rec valid_macro active name =
-    if List.mem name active then false
+    if List.mem name active then
+      (* C headers also use self-aliases to make enumerators visible to #ifdef.
+         Only the exact self-alias is safe, not arbitrary macro cycles. *)
+      List.mem name enum_names
+      && Hashtbl.find_opt definitions name = Some (None, name)
     else
       match Hashtbl.find_opt checked name with
       | Some valid -> valid
@@ -1547,7 +1551,7 @@ let integer_macro_names ~type_names definitions =
             let valid_reference =
               (not literal_args)
               && (if Hashtbl.mem definitions name then valid_macro active name
-                  else List.mem name type_names)
+                  else List.mem name type_names || List.mem name enum_names)
               &&
               let after = skip_spaces text finish in
               if uses_paste [] name && after < len && text.[after] = '(' then
@@ -1712,8 +1716,8 @@ let floating_value_source value =
   in
   String.sub text 0 (finish (String.length text - 1))
 
-let constant_macro_decls target_info ~type_names ~include_flags ~include_source
-    ~wrapper ~decls =
+let constant_macro_decls target_info ~type_names ~enum_names ~include_flags
+    ~include_source ~wrapper ~decls =
   let result =
     run_command_capture ~prog:"clang"
       ~args:([ "-dM"; "-E"; "-x"; "c" ] @ include_flags @ [ wrapper ])
@@ -1759,7 +1763,7 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
         |> List.filter exported
       in
       let names =
-        integer_macro_names ~type_names definitions
+        integer_macro_names ~type_names ~enum_names definitions
         |> List.filter (fun name ->
             exported name && not (List.mem name floating_names))
         |> fun names -> names @ floating_names @ string_names
@@ -1967,6 +1971,13 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                 let decls =
                   decls
                   @ constant_macro_decls target_info
+                      ~enum_names:
+                        (nodes
+                        |> List.filter (fun node -> node_kind node = "EnumDecl")
+                        |> List.concat_map (yojson_list "inner")
+                        |> List.filter (fun node ->
+                            node_kind node = "EnumConstantDecl")
+                        |> List.map node_name)
                       ~type_names:
                         (nodes
                         |> List.filter (fun node ->

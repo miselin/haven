@@ -26,11 +26,15 @@ the executable.
   integer constants, including the operation, algorithm, and option constants
   in macOS CommonCrypto headers. They expose no enum storage type.
 - Object-like integer constant macros, including literals, macro references,
-  and integer expressions with C casts and `sizeof` using builtin type names,
-  header typedefs, or declared struct/union tags. Clang determines their values
-  and target integer types, preserving signedness and values through 64 bits.
+  and integer expressions using enum constants, C casts, and `sizeof` with
+  builtin type names, header typedefs, or declared struct/union tags. Clang
+  determines their values and target integer types, preserving signedness and
+  values through 64 bits.
   This includes macOS
-  `CLOCKS_PER_SEC` and `INADDR_LOOPBACK`. Direct object-like ASCII string
+  `CLOCKS_PER_SEC`, `CLOCK_MONOTONIC`, `CLOCK_REALTIME`, and `INADDR_LOOPBACK`.
+  Private enumerators can back public macros without being exported themselves.
+  Exact self-aliases such as `#define XML_STATUS_ERROR XML_STATUS_ERROR` also
+  import when the name is a declared enumerator. Direct object-like ASCII string
   literals import as `cstr` constants, including SQLite's `SQLITE_VERSION` and
   `SQLITE_SOURCE_ID`. Clang interprets escapes and joins adjacent ordinary
   literals, preserving control bytes. String aliases, expressions, prefixed
@@ -45,11 +49,10 @@ the executable.
   Tagged record sizes include opaque unions and bitfield records without
   enabling their field access or by-value ABI. For example, macOS
   `netinet/tcp.h`'s `TCP_MAXOLEN` imports despite using `sizeof(struct tcphdr)`.
-  Incomplete record sizes and integer expressions needing enum constants remain
-  omitted. Numeric function-like expansion is supported inside
-  object-like constants, including the integer-suffix token pasting used by
-  `INTMAX_C` and `UINTMAX_C` in standard integer limits. Pasting calls require
-  raw numeric arguments; macro-name arguments are conservatively omitted.
+  Incomplete record sizes remain omitted. Numeric function-like expansion is
+  supported inside object-like constants, including the integer-suffix token
+  pasting used by `INTMAX_C` and `UINTMAX_C` in standard integer limits. Pasting
+  calls require raw numeric arguments; macro-name arguments are conservatively omitted.
   Function-like macros themselves are not Haven functions. Stringizing, general
   identifier pasting, variadic macros, and context-dependent builtins such as
   `__LINE__` stay excluded.
