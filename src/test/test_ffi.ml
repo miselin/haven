@@ -528,6 +528,11 @@ int main(void) {
 
 let enum_header =
   {|
+enum { StreamRead = 1, StreamWrite = 2, StreamReadWrite = StreamRead | StreamWrite };
+enum { StreamError = -17, StreamNextError, StreamMinimum = (-9223372036854775807LL - 1) };
+enum { StreamMaximum = 0xffffffffffffffffULL };
+int check_stream_options(unsigned int flags, int error, int next_error,
+                         long long minimum, unsigned long long maximum);
 typedef enum { SmallZero, SmallOne, SmallExplicit = 7, SmallNext } Small;
 typedef enum {
   WideBase = 0xffffffffU, WideNext, WideMax = 0xffffffffffffffffULL
@@ -584,6 +589,8 @@ pub impure fn relay_signed(SignedCallback callback, SignedWide value) -> SignedW
   callback(value)
 }
 pub impure fn sut() -> i32 {
+  if check_stream_options(StreamReadWrite, StreamError, StreamNextError,
+                          StreamMinimum, StreamMaximum) != 0 { ret 11; };
   if SmallZero != 0 || SmallOne != 1 || SmallNext != 8 { ret 1; };
   if WideBase != 4294967295 || WideNext != 4294967296 ||
       WideMax != as<u64>(-1) { ret 2; };
@@ -630,6 +637,11 @@ extern UnsignedShort haven_unsigned_short(UnsignedShort);
 extern WideAlias relay_wide(WideCallback, WideAlias);
 extern SignedWide relay_signed(SignedCallback, SignedWide);
 static int live_records;
+int check_stream_options(unsigned int flags, int error, int next_error,
+                         long long minimum, unsigned long long maximum) {
+  return flags != (StreamRead | StreamWrite) || error != StreamError ||
+    next_error != StreamNextError || minimum != StreamMinimum || maximum != StreamMaximum;
+}
 WideAlias enum_wide(WideAlias value) { return value; }
 SignedWide enum_signed(SignedWide value) { return value; }
 SignedByte enum_signed_byte(SignedByte value) { return value; }

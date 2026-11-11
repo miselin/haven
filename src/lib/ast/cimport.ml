@@ -862,8 +862,9 @@ let make_struct_decl target_info node_by_id ~name json qual =
 
 let enum_decls enum_infos name json =
   match Hashtbl.find_opt enum_infos (node_id json) with
-  | Some (underlying, constants) -> CTypeAlias (name, underlying) :: constants
-  | None -> [ CTypeForward name ]
+  | Some (Some underlying, constants) ->
+      CTypeAlias (name, underlying) :: constants
+  | Some (None, _) | None -> [ CTypeForward name ]
 
 let typedef_owned_tag json =
   let rec find_owned_tag = function
@@ -1005,7 +1006,11 @@ let decls_of_node target_info node_by_id enum_infos blocked_enums json =
           | Some decl -> [ decl ]
           | None -> [])
     | "EnumDecl" ->
-        if String.equal name "" || not (is_valid_identifier name) then []
+        if String.equal name "" then
+          match Hashtbl.find_opt enum_infos (node_id json) with
+          | Some (_, constants) -> constants
+          | None -> []
+        else if not (is_valid_identifier name) then []
         else enum_decls enum_infos name json
     | _ -> []
 
@@ -1146,8 +1151,11 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
     List.filter_map
       (fun node ->
         let name = node_name node in
-        if (not (is_valid_identifier name)) || has_layout_attributes node then
-          None
+        let anonymous = node_kind node = "EnumDecl" && name = "" in
+        if
+          ((not anonymous) && not (is_valid_identifier name))
+          || has_layout_attributes node
+        then None
         else
           let tag =
             match node_kind node with
@@ -1164,8 +1172,11 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
                 Some
                   ( node,
                     tag,
-                    if node_kind node = "EnumDecl" then "enum " ^ name else name
-                  )))
+                    if anonymous then None
+                    else
+                      Some
+                        (if node_kind node = "EnumDecl" then "enum " ^ name
+                         else name) )))
       nodes
   in
   let integer_types =
@@ -1186,16 +1197,10 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
   let probes =
     List.mapi
       (fun index (node, tag, spelling) ->
-        let type_probe = Printf.sprintf "__haven_enum_type_%d" index in
-        let branches =
-          List.mapi
-            (fun code ty ->
-              Printf.sprintf
-                "%s: ((sizeof(%s) == sizeof(%s) && _Alignof(%s) == \
-                 _Alignof(%s)) ? %d : 0)"
-                ty spelling ty spelling ty (code + 1))
-            integer_types
-          |> String.concat ", "
+        let type_probe =
+          Option.map
+            (fun _ -> Printf.sprintf "__haven_enum_type_%d" index)
+            spelling
         in
         let values =
           constants tag
@@ -1204,24 +1209,43 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
               is_valid_identifier name && not (should_skip_exported_name name))
           |> List.mapi (fun n constant ->
               let probe = Printf.sprintf "__haven_enum_value_%d_%d" index n in
+              let value =
+                match type_probe with
+                | Some type_probe ->
+                    Printf.sprintf "__builtin_choose_expr(%s != 0, (%s), 0)"
+                      type_probe (node_name constant)
+                | None -> node_name constant
+              in
               ( constant,
                 probe,
                 Printf.sprintf
-                  "#ifndef %s\n\
-                   #undef %s\n\
-                   enum { %s = __builtin_choose_expr(%s != 0, (%s), 0) };\n\
-                   #endif\n"
-                  (node_name constant) probe probe type_probe
-                  (node_name constant) ))
+                  "#ifndef %s\n#undef %s\nenum { %s = (%s) };\n#endif\n"
+                  (node_name constant) probe probe value ))
+        in
+        let value_source =
+          String.concat "" (List.map (fun (_, _, source) -> source) values)
         in
         let source =
-          Printf.sprintf
-            "#ifndef %s\n\
-             #undef %s\n\
-             enum { %s = _Generic((%s)0, %s, default: 0) };\n\
-             %s#endif\n"
-            (node_name node) type_probe type_probe spelling branches
-            (String.concat "" (List.map (fun (_, _, source) -> source) values))
+          match (type_probe, spelling) with
+          | Some type_probe, Some spelling ->
+              let branches =
+                List.mapi
+                  (fun code ty ->
+                    Printf.sprintf
+                      "%s: ((sizeof(%s) == sizeof(%s) && _Alignof(%s) == \
+                       _Alignof(%s)) ? %d : 0)"
+                      ty spelling ty spelling ty (code + 1))
+                  integer_types
+                |> String.concat ", "
+              in
+              Printf.sprintf
+                "#ifndef %s\n\
+                 #undef %s\n\
+                 enum { %s = _Generic((%s)0, %s, default: 0) };\n\
+                 %s#endif\n"
+                (node_name node) type_probe type_probe spelling branches
+                value_source
+          | _ -> value_source
         in
         (node, tag, type_probe, values, source))
       candidates
@@ -1260,44 +1284,47 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
         List.iter
           (fun (node, tag, type_probe, values, _) ->
             let underlying =
-              Option.bind (Hashtbl.find_opt evaluated type_probe) (fun expr ->
-                  Option.bind (yojson_string_opt "value" expr) (fun code ->
-                      Option.bind (int_of_string_opt code) (fun code ->
-                          Option.bind
-                            (if code <= 0 then None
-                             else List.nth_opt integer_types (code - 1))
-                            (fun ty ->
-                              match parse_c_type target_info ty with
-                              | CInt (_, (8 | 16 | 32 | 64)) as ty -> Some ty
-                              | _ -> None))))
+              Option.bind type_probe (fun type_probe ->
+                  Option.bind (Hashtbl.find_opt evaluated type_probe)
+                    (fun expr ->
+                      Option.bind (yojson_string_opt "value" expr) (fun code ->
+                          Option.bind (int_of_string_opt code) (fun code ->
+                              Option.bind
+                                (if code <= 0 then None
+                                 else List.nth_opt integer_types (code - 1))
+                                (fun ty ->
+                                  match parse_c_type target_info ty with
+                                  | CInt (_, (8 | 16 | 32 | 64)) as ty ->
+                                      Some ty
+                                  | _ -> None)))))
             in
-            Option.iter
-              (fun underlying ->
-                let decls =
-                  List.filter_map
-                    (fun (constant, probe, _) ->
-                      Option.bind (Hashtbl.find_opt evaluated probe)
-                        (fun expr ->
-                          let ty =
-                            match
-                              Option.map (parse_c_type target_info)
-                                (qual_type expr)
-                            with
-                            | Some (CInt (_, (8 | 16 | 32 | 64)) as ty) -> ty
-                            | _ -> underlying
-                          in
-                          Option.bind (yojson_string_opt "value" expr)
-                            (fun value ->
-                              Option.map
-                                (fun value ->
-                                  CConstDecl
-                                    { name = node_name constant; ty; value })
-                                (integer_value_source ty value))))
-                    values
-                in
-                Hashtbl.replace infos (node_id node) (underlying, decls);
-                Hashtbl.replace infos (node_id tag) (underlying, decls))
-              underlying)
+            (* Standalone anonymous enums expose constants, not a storage type.
+               Their values need no compatible enum representation. *)
+            if Option.is_none type_probe || Option.is_some underlying then (
+              let decls =
+                List.filter_map
+                  (fun (constant, probe, _) ->
+                    Option.bind (Hashtbl.find_opt evaluated probe) (fun expr ->
+                        let ty =
+                          match
+                            Option.map (parse_c_type target_info)
+                              (qual_type expr)
+                          with
+                          | Some (CInt (_, (8 | 16 | 32 | 64)) as ty) -> Some ty
+                          | _ -> underlying
+                        in
+                        Option.bind ty (fun ty ->
+                            Option.bind (yojson_string_opt "value" expr)
+                              (fun value ->
+                                Option.map
+                                  (fun value ->
+                                    CConstDecl
+                                      { name = node_name constant; ty; value })
+                                  (integer_value_source ty value)))))
+                  values
+              in
+              Hashtbl.replace infos (node_id node) (underlying, decls);
+              Hashtbl.replace infos (node_id tag) (underlying, decls)))
           probes
     | Unix.WEXITED _ | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
         failwith

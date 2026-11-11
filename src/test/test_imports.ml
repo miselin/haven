@@ -237,6 +237,12 @@ ModeAgain *inspect_mode(void);
 #define Masked 7
 #define __haven_enum_type_0 999
 #define __haven_enum_value_0_0 999
+enum { AnonymousMasked = 1, AnonymousVisible = 7, AnonymousContext = 2,
+       match = 3, __AnonymousPrivate = 4 };
+enum { AnonymousMaximum = 0xffffffffffffffffULL };
+enum { AnonymousNegative = -17, AnonymousNext };
+#define AnonymousMasked 23
+#define AnonymousContext __LINE__
 |};
       let path = Filename.concat root "sut.hv" in
       write_file path "cimport \"api.h\";";
@@ -311,6 +317,43 @@ ModeAgain *inspect_mode(void);
         (match masked with
         | Some { value = Core.Literal { value = Core.Integer 7; _ }; _ } -> true
         | _ -> false);
+      let constants =
+        List.filter_map
+          (fun (decl : Core.top_decl) ->
+            match decl.value with
+            | Core.VDecl var -> Some (var.value.name.value, var.value.ty)
+            | _ -> None)
+          decls
+      in
+      List.iter
+        (fun (name, signedness, bits) ->
+          match List.assoc_opt name constants with
+          | Some { value = Core.NumericType numeric; _ } ->
+              assert_true
+                ("anonymous enumerator type: " ^ name)
+                (numeric.signedness = signedness && numeric.bits = bits)
+          | _ -> failwith ("missing anonymous enumerator: " ^ name))
+        [
+          ("AnonymousVisible", Haven.Token.Signed, 32);
+          ("AnonymousMaximum", Haven.Token.Unsigned, 64);
+          ("AnonymousNegative", Haven.Token.Signed, 32);
+          ("AnonymousNext", Haven.Token.Signed, 32);
+        ];
+      List.iter
+        (fun name ->
+          assert_true
+            ("unsupported anonymous enumerator imported: " ^ name)
+            (not (List.mem_assoc name constants)))
+        [ "AnonymousContext"; "match"; "__AnonymousPrivate" ];
+      write_file path
+        "cimport \"api.h\"; pub impure fn rejected() -> void { \
+         AnonymousVisible = 9; }";
+      let rejected = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_diagnostic_category "anonymous enumerator constness category"
+        Analysis.Semantic rejected.semantic.diagnostics;
+      assert_any_diagnostic_message_contains "anonymous enumerator constness"
+        "assignment to immutable binding AnonymousVisible"
+        rejected.semantic.diagnostics;
       write_file path
         "cimport \"api.h\"; pub impure fn rejected() -> i32 { \
          bad_clash_alias() }";

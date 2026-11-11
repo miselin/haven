@@ -22,7 +22,9 @@ the executable.
   while `char *const` is an immutable pointer.
 - Complete C enums whose backing integer and ordinary layout Clang can verify,
   including narrow fixed-base enums, signed/unsigned 64-bit values, aliases,
-  and implicit enumerators.
+  and implicit enumerators. Standalone anonymous enums also export their
+  integer constants, including the operation, algorithm, and option constants
+  in macOS CommonCrypto headers. They expose no enum storage type.
 - Object-like integer constant macros, including literals, macro references,
   and integer expressions with C casts and `sizeof` using builtin type names,
   header typedefs, or declared struct/union tags. Clang determines their values
