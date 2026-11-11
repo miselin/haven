@@ -847,7 +847,21 @@ let record_is_union json qual =
   | Some "union" -> true
   | _ -> starts_with ~prefix:"union " qual
 
+let rec record_definition node_by_id json =
+  if yojson_bool "completeDefinition" json || has_layout_attributes json then
+    json
+  else
+    match yojson_string_opt "previousDecl" json with
+    | Some id -> (
+        match Hashtbl.find_opt node_by_id id with
+        | Some previous -> record_definition node_by_id previous
+        | None -> json)
+    | None -> json
+
 let make_struct_decl target_info node_by_id ~name json qual =
+  (* A tag typedef may own a later, incomplete redeclaration of a complete
+     record, as CGPoint does in the macOS SDK. Keep the complete definition. *)
+  let json = record_definition node_by_id json in
   let fields =
     yojson_list "inner" json
     |> List.filter (fun child -> String.equal (node_kind child) "FieldDecl")
@@ -1031,10 +1045,59 @@ let render_source decls =
   in
   String.concat "\n\n" (List.map render_decl (forward_decls @ decls))
 
-(* LLVM aggregate values are not C ABI signatures: e.g. Apple AArch64
-   passes a pair of C ints as one i64, not two i32 arguments. Keep records
-   usable through pointers; admit only the explicitly proven Pair32 class. *)
-let prune_unsupported_function_abis ~allow_pair32 decls =
+(* Only a plain typedef chain to the builtin double type can prove an HFA
+   field. Desugared spelling alone loses qualifiers, alignment and vectors. *)
+let plain_double_aliases nodes node_by_id =
+  (* A later attributed redeclaration invalidates an earlier plain proof,
+     including aliases that still reference the earlier declaration's ID. *)
+  let typedefs = Hashtbl.create 128 in
+  List.iter
+    (fun node ->
+      if node_kind node = "TypedefDecl" then
+        let name = node_name node in
+        let previous =
+          Option.value ~default:[] (Hashtbl.find_opt typedefs name)
+        in
+        Hashtbl.replace typedefs name (node :: previous))
+    nodes;
+  let tag_names =
+    nodes
+    |> List.filter (fun node ->
+        List.mem (node_kind node) [ "RecordDecl"; "EnumDecl" ])
+    |> List.map node_name
+  in
+  let rec plain_double seen node =
+    let children = yojson_list "inner" node in
+    match (node_kind node, children) with
+    | "BuiltinType", [] -> qual_type node = Some "double"
+    | "TypedefDecl", _ ->
+        (not (List.mem (node_name node) tag_names))
+        && List.for_all
+             (fun decl ->
+               match yojson_list "inner" decl with
+               | [ child ] -> plain_double seen child
+               | _ -> false)
+             (Hashtbl.find typedefs (node_name node))
+    | ("ElaboratedType" | "ParenType"), [ child ] -> plain_double seen child
+    | "TypedefType", _ -> (
+        match yojson_member_opt "decl" node with
+        | Some decl when not (List.mem (node_id decl) seen) ->
+            Option.fold ~none:false
+              ~some:(plain_double (node_id decl :: seen))
+              (Hashtbl.find_opt node_by_id (node_id decl))
+        | _ -> false)
+    | _ -> false
+  in
+  List.filter_map
+    (fun node ->
+      if node_kind node = "TypedefDecl" && plain_double [] node then
+        Some (node_name node)
+      else None)
+    nodes
+
+(* LLVM aggregate values are not C ABI signatures. Keep unsupported records
+   usable through pointers; admit only the two explicitly proven classes. *)
+let prune_unsupported_function_abis ~allow_aggregates ~double_aliases decls =
   let aliases =
     List.filter_map
       (function CTypeAlias (name, ty) -> Some (name, ty) | _ -> None)
@@ -1045,11 +1108,12 @@ let prune_unsupported_function_abis ~allow_pair32 decls =
       (function CTypeStruct (name, fields) -> Some (name, fields) | _ -> None)
       decls
   in
-  (* Field aliases may hide alignment or vector attributes that this importer
-     does not yet model. Verified enum storage alone does not prove an
-     aggregate ABI. Only direct C integer fields prove
-     this first aggregate class; record-name aliases remain supported. *)
-  let integer_width = function CInt (_, bits) -> Some bits | _ -> None in
+  let abi_field = function
+    | CInt (_, bits) -> C_abi.Integer bits
+    | CDouble -> C_abi.Double
+    | CNamed name when List.mem name double_aliases -> C_abi.Double
+    | _ -> C_abi.Other
+  in
   let rec abi_value seen = function
     | CVoid | CInt _ | CFloat | CDouble | CString | CPointer _ -> true
     | CArray _ | CUnsupported _ -> false
@@ -1061,11 +1125,13 @@ let prune_unsupported_function_abis ~allow_pair32 decls =
           match List.assoc_opt name aliases with
           | Some ty -> abi_value (name :: seen) ty
           | None ->
-              allow_pair32
+              allow_aggregates
               && Option.fold ~none:false
                    ~some:(fun fields ->
-                     C_abi.is_pair32
-                       (List.map (fun (_, ty) -> integer_width ty) fields))
+                     Option.is_some
+                       (C_abi.aggregate_plan
+                          (Llvm_target.Target.default_triple ())
+                          (List.map (fun (_, ty) -> abi_field ty) fields)))
                    (List.assoc_opt name records))
   in
   let rec callbacks_supported = function
@@ -1842,9 +1908,10 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                       Int.compare left right)
                   |> List.map snd
                   |> prune_unsupported_function_abis
-                       ~allow_pair32:
+                       ~double_aliases:(plain_double_aliases nodes node_by_id)
+                       ~allow_aggregates:
                          (target_info.apple_arm64
-                         && C_abi.supports_pair32
+                         && C_abi.supports_aggregates
                               (Llvm_target.Target.default_triple ()))
                   |> prune_unlowerable_decls
                 in

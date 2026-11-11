@@ -1,31 +1,44 @@
 # C aggregate ABI lowering
 
-## Implemented boundary: Apple AArch64 Pair32
+## Implemented boundary: Apple AArch64 pairs
 
-The first by-value record class is intentionally exact:
+The by-value record classes are intentionally exact:
 
 ```c
 typedef struct { int x; unsigned int y; } Pair32;
+typedef struct { double x; double y; } DoublePair;
 ```
 
-Two **direct, unqualified** 32-bit integer fields, ordinary layout, size eight
-bytes, alignment four bytes. Either signedness is allowed. Clang's target macros
-and LLVM's native target must both identify Apple AArch64 before `cimport`
-admits this class. The compiler also verifies the LLVM layout size/alignment.
+Pair32 has two **direct, unqualified** 32-bit integer fields, ordinary layout,
+size eight bytes, alignment four bytes. Either signedness is allowed.
+DoublePair has two unqualified binary64 fields, ordinary layout, size sixteen
+bytes, alignment eight bytes. Clang's target macros and LLVM's native target
+must both identify Apple AArch64 before `cimport` admits either class. The
+compiler also verifies the LLVM layout size/alignment.
 
-Field typedefs are deliberately excluded for now. The importer's general
-alias handling can lose alignment and compiler-vector information;
-a supposedly integer alias is not adequate proof of the C representation.
-Verified enum storage does not admit enum fields to this aggregate class.
-Record-name aliases such as the `Pair32` typedef above are supported.
+Integer field typedefs remain excluded. Double field typedefs require an
+unmodified Clang type-node chain ending at builtin `double`, including every
+redeclaration of each referenced typedef. This admits the SDK's `CGFloat`, and
+therefore `CGPoint`, `CGSize`, and `CGVector`. Qualified, attributed, vector, and
+tag-conflicting aliases do not prove this class. The importer's general alias
+handling can lose alignment and compiler-vector information; desugared type
+spelling alone is insufficient. Verified enum storage does not admit enum
+fields to either class. Record-name aliases are supported.
 Packed/aligned records, bitfields, vectors, nested aggregates, other field
 counts, and other targets remain guarded. Pointer-based wrappers remain the
 portable route.
 
-### One canonical physical signature
+### One canonical ABI plan
 
-Logical Haven types and in-memory records remain unchanged. Every regular
-function boundary for this shape uses physical `i64` parameters/returns:
+Logical Haven types and in-memory records remain unchanged. A shared plan
+selects separate physical argument and result types:
+
+| Class | Argument | Result |
+|---|---|---|
+| Pair32 | `i64` | `i64` |
+| DoublePair | `[2 x double]` | ordinary two-double record |
+
+Every regular function boundary consumes this plan:
 
 - declarations and definitions;
 - direct calls and function-pointer calls;
@@ -33,17 +46,18 @@ function boundary for this shape uses physical `i64` parameters/returns:
 - constructor arguments and variadic tails;
 - explicit and implicit returns.
 
-This is a universal rule for the supported shape, including internal Haven
+This is a universal rule for the supported shapes, including internal Haven
 functions. Import-only rewriting would be unsound because a function pointer
 can lose its declaration provenance. LLVM intrinsic signatures are untouched.
 
-Pack/unpack uses an aligned eight-byte temporary. The exact shape has no
-padding, and the physical value has the same size, so this does not overread
-a shorter allocation. Broadening the rule to “small structs” is not safe.
+Pack/unpack uses a temporary with the physical type's alignment. Both exact
+classes have no padding and equal logical/physical sizes, so this does not
+overread a shorter allocation. Identity results need no conversion.
+Broadening the rule to “small structs” is not safe.
 
-**Rebuild all dependent Haven object files.** Pair32 interfaces produced by
-older compilers used raw LLVM aggregate signatures and are not binary-compatible
-with this corrected rule.
+**Rebuild all dependent Haven object files.** Older compilers used raw LLVM
+aggregate signatures for Pair32 and two-double Haven records. Their interfaces
+are not binary-compatible with the corrected rules.
 
 ## Validation
 
@@ -57,9 +71,18 @@ arguments and returns in both C directions, callbacks in both directions,
 ordinary Haven internal and indirect calls, arguments after eight fixed integer
 arguments (forcing stack transport), variadic arguments, and constructor
 arguments. Signed negative and high-bit unsigned field values check the entire
-64-bit payload. IR checks require the physical `i64` signature. Separate import
-negatives cover packed/aligned, typedef-hidden alignment, enums, compiler
-vectors, floating/mixed fields, nesting, and other sizes.
+64-bit payload. The CoreGraphics harness imports actual SDK geometry records
+and links the framework's `CGPointEqualToPoint` function. It exercises all three
+geometry types, calls/returns and callbacks in both directions, internal and
+indirect calls, constructors, variadic tails, and a two-double argument after
+seven floating arguments followed by another scalar. This forces the entire
+HFA onto the stack rather than splitting it across register and stack. Exact
+negative-zero and quiet-NaN payloads check bit preservation.
+
+IR checks require the physical `i64` and asymmetric HFA signatures. Separate
+import negatives cover packed/aligned records, typedef-hidden alignment,
+qualified and tag-conflicting double aliases, enums, compiler vectors,
+float/mixed fields, nesting, and other sizes.
 
 Executable validation currently covers macOS Apple Silicon. The tests assert
 that Linux AArch64 and both x86-64 targets remain disabled; an observed matching
@@ -93,14 +116,13 @@ Linux AArch64 shares several shapes but also emits an `alignstack(8)` attribute
 on the Hfa argument. These cross-target IR observations are not execution tests
 on those targets.
 
-### Next architecture step
+### Further expansion
 
-Before expanding, replace the single-value shape rule with an explicit ABI
-plan describing logical arguments, physical pieces, hidden return parameters,
-coercion offsets, alignment, and attributes. Both call emission and function
-entry/exit must consume the same plan, including callbacks and lifecycle calls.
+The current plans retain one physical LLVM value per logical argument and
+have no hidden return parameters. Shapes requiring split arguments, padding,
+indirect results, or ABI attributes need a richer plan consumed by both call
+emission and function entry/exit, including callbacks and lifecycle calls.
 Use authoritative source layouts rather than reconstructing C layout from
-lossy imported aliases. Add native differential C harnesses per target and
-shape, including register exhaustion, padding, nested records, and HFA rules.
-Until that machinery is in place, unsupported imports stay omitted rather
-than receiving guessed signatures.
+lossy imported aliases, and add native differential C harnesses per target
+and shape. Unsupported imports stay omitted rather than receiving guessed
+signatures.

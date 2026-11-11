@@ -133,18 +133,26 @@ pointer-taking APIs can be imported, but by-value APIs and field access are
 unavailable. Use C accessor functions or a wrapper instead. The same applies
 to records containing unsupported field types.
 
-Ordinary C records can be used through pointers. On Apple AArch64, the exact
-**Pair32** class also supports by-value parameters and returns: two direct
-32-bit unqualified C integer fields, with ordinary 8-byte size and 4-byte
-alignment.
-Signed and unsigned fields may be mixed. Field typedefs, enum fields, nested
-records, vectors, special alignment/packing, and all other shapes remain
-excluded. Other targets still reject all C aggregate-by-value imports.
+Ordinary C records can be used through pointers. On Apple AArch64, two exact
+classes also support by-value parameters and returns:
+
+- **Pair32:** two direct 32-bit unqualified C integer fields, with ordinary
+  8-byte size and 4-byte alignment. Signed and unsigned fields may be mixed.
+- **DoublePair:** two unqualified binary64 fields, with ordinary 16-byte size
+  and 8-byte alignment. Plain-double typedef chains verified from Clang's type
+  nodes are supported, including the SDK's `CGFloat`. CoreGraphics `CGPoint`,
+  `CGSize`, and `CGVector` therefore import by value.
+
+Integer field typedefs, qualified or modified double aliases, enum fields,
+nested records, vectors, special alignment/packing, and all other shapes remain
+excluded. In particular, `CGRect` and `CGAffineTransform` are not admitted by
+these rules. Other targets still reject all C aggregate-by-value imports.
 
 This rule is applied consistently to Haven internal/public functions,
 callbacks, lifecycle arguments, and variadic tails, not just direct C calls.
-Rebuild all Haven objects using Pair32 interfaces: their physical ABI changed
-from a raw LLVM struct to a single 64-bit value. See
+Rebuild all Haven objects using these interfaces: Pair32 now uses a single
+64-bit physical value, and two-double records use an LLVM double-array argument
+with an ordinary record result. See
 [C aggregate ABI lowering](c-aggregate-abi.md) for evidence, tests, and the
 roadmap for broader support. Manually declaring a foreign function
 does not verify that its signature matches the C declaration.

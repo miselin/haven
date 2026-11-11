@@ -649,50 +649,60 @@ let build_alloca t ty name =
   Llvm.position_at_end current_block t.builder;
   slot
 
-let uses_pair32_abi t resolved =
-  C_abi.supports_pair32 (Llvm.target_triple t.llmodule)
-  && Option.fold ~none:false
-       ~some:(fun fields ->
-         C_abi.is_pair32
-           (List.map
-              (function
-                | _, Analysis.ResolvedInt (_, bits) -> Some bits | _ -> None)
-              fields)
-         && Llvm_target.DataLayout.abi_size
-              (llvm_type_of_resolved t resolved)
-              t.data_layout
-            = 8L
-         && Llvm_target.DataLayout.abi_align
-              (llvm_type_of_resolved t resolved)
-              t.data_layout
-            = 4)
-       (Analysis.lookup_struct_fields t.type_env dummy_loc resolved)
+let aggregate_abi_plan t resolved =
+  Option.bind (Analysis.lookup_struct_fields t.type_env dummy_loc resolved)
+    (fun fields ->
+      let plan =
+        C_abi.aggregate_plan
+          (Llvm.target_triple t.llmodule)
+          (List.map
+             (function
+               | _, Analysis.ResolvedInt (_, bits) -> C_abi.Integer bits
+               | _, Analysis.ResolvedF64 -> C_abi.Double
+               | _ -> C_abi.Other)
+             fields)
+      in
+      Option.bind plan (fun plan ->
+          let ty = llvm_type_of_resolved t resolved in
+          if
+            Llvm_target.DataLayout.abi_size ty t.data_layout = plan.size
+            && Llvm_target.DataLayout.abi_align ty t.data_layout = plan.align
+          then Some plan
+          else None))
 
-let abi_type t resolved =
-  if uses_pair32_abi t resolved then i64_type t
-  else llvm_type_of_resolved t resolved
+let abi_coercion t ~result resolved =
+  match aggregate_abi_plan t resolved with
+  | None -> C_abi.Identity
+  | Some plan -> if result then plan.result else plan.argument
+
+let abi_type t ~result resolved =
+  match abi_coercion t ~result resolved with
+  | C_abi.Identity -> llvm_type_of_resolved t resolved
+  | C_abi.I64 -> i64_type t
+  | C_abi.Double_array -> Llvm.array_type (double_type t) 2
 
 let abi_function_type t ~intrinsic params ret vararg =
-  let lower ty =
-    if intrinsic then llvm_type_of_resolved t ty else abi_type t ty
+  let lower ~result ty =
+    if intrinsic then llvm_type_of_resolved t ty else abi_type t ~result ty
   in
-  let params = Array.of_list (List.map lower params) in
-  if vararg then Llvm.var_arg_function_type (lower ret) params
-  else Llvm.function_type (lower ret) params
+  let params = Array.of_list (List.map (lower ~result:false) params) in
+  if vararg then Llvm.var_arg_function_type (lower ~result:true ret) params
+  else Llvm.function_type (lower ~result:true ret) params
 
-let pack_abi_value t resolved value =
-  if not (uses_pair32_abi t resolved) then value
+let pack_abi_value t ?(result = false) resolved value =
+  if abi_coercion t ~result resolved = C_abi.Identity then value
   else
-    (* Exact eight-byte objects only. An i64 scratch slot provides sufficient
-       alignment without reading padding beyond the source object. *)
-    let slot = build_alloca t (i64_type t) "abi.pack" in
+    (* Both exact classes have no padding and equal logical/physical sizes.
+       The physical scratch type is at least as aligned as the logical one. *)
+    let physical = abi_type t ~result resolved in
+    let slot = build_alloca t physical "abi.pack" in
     ignore (Llvm.build_store value slot t.builder);
-    Llvm.build_load (i64_type t) slot "abi.i64" t.builder
+    Llvm.build_load physical slot "abi.value" t.builder
 
-let unpack_abi_value t resolved value =
-  if not (uses_pair32_abi t resolved) then value
+let unpack_abi_value t ?(result = false) resolved value =
+  if abi_coercion t ~result resolved = C_abi.Identity then value
   else
-    let slot = build_alloca t (i64_type t) "abi.unpack" in
+    let slot = build_alloca t (abi_type t ~result resolved) "abi.unpack" in
     ignore (Llvm.build_store value slot t.builder);
     Llvm.build_load
       (llvm_type_of_resolved t resolved)
@@ -2574,7 +2584,7 @@ and emit_call t (expr : Core.expression) (call : Core.call) =
       add_integer_abi_attrs t Llvm.add_call_site_attr result params ret;
     if Analysis.equal_resolved_type ret Analysis.ResolvedVoid then unit_value t
     else if intrinsic then result
-    else unpack_abi_value t ret result
+    else unpack_abi_value t ~result:true ret result
   in
   let emit_expected_enum_constructor (id : Core.identifier) enum_ty enum_name =
     match Analysis.lookup_enum_variant t.type_env call.loc enum_ty id.value with
@@ -3681,7 +3691,7 @@ let lower_function_body t (fn_decl : Core.function_decl) =
       | Some slot ->
           ignore
             (Llvm.build_ret
-               (pack_abi_value t return_resolved_type
+               (pack_abi_value t ~result:true return_resolved_type
                   (Llvm.build_load
                      (llvm_type_of_resolved t return_resolved_type)
                      slot "retval" t.builder))

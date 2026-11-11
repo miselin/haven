@@ -41,7 +41,8 @@ int check_args(int marker, ...) {
 int main(void) { return sut(); }
 |}
 
-let run_native ?header ?(compiler = "cc") ~name ~source ~harness () =
+let run_native ?header ?(compiler = "cc") ?(link_args = []) ~name ~source
+    ~harness () =
   with_temp_dir ("haven-ffi-" ^ name) (fun temp ->
       let hv = Filename.concat temp "sut.hv" in
       let c = Filename.concat temp "harness.c" in
@@ -61,6 +62,7 @@ let run_native ?header ?(compiler = "cc") ~name ~source ~harness () =
             (Test_rc.run_command_capture ~prog:compiler
                ~args:
                  ([ c; obj; runtime; "-o"; exe ]
+                 @ link_args
                  @
                  if Haven.Ast.Platform_defaults_common.is_linux_host () then
                    [ "-no-pie"; "-lm" ]
@@ -713,6 +715,40 @@ typedef struct { int x; float y; } MixedPair;
 typedef struct { long long x; } Single64;
 typedef struct { int x; int y; int z; } Triple32;
 typedef struct { Point nested; } NestedPair;
+typedef struct { double x; double y; } DoublePair;
+DoublePair double_pair(DoublePair p);
+typedef double PlainDouble;
+typedef PlainDouble DoubleChain;
+typedef struct { DoubleChain x; PlainDouble y; } DoubleAliasPair;
+DoubleAliasPair double_alias_pair(DoubleAliasPair p);
+typedef double AlignedDouble __attribute__((aligned(16)));
+typedef AlignedDouble AlignedDoubleChain;
+typedef struct { AlignedDoubleChain x; AlignedDoubleChain y; } AlignedDoublePair;
+AlignedDoublePair wrong_aligned_double(AlignedDoublePair p);
+typedef double VectorDouble __attribute__((vector_size(16)));
+typedef struct { VectorDouble x; VectorDouble y; } VectorDoublePair;
+VectorDoublePair wrong_vector_double(VectorDoublePair p);
+typedef const double ConstDouble;
+typedef struct { ConstDouble x; ConstDouble y; } ConstDoublePair;
+ConstDoublePair wrong_const_double(ConstDoublePair p);
+typedef struct __attribute__((packed)) { double x; double y; } PackedDoublePair;
+PackedDoublePair wrong_packed_double(PackedDoublePair p);
+typedef struct { double x; double y; double z; } DoubleTriple;
+DoubleTriple wrong_double_triple(DoubleTriple p);
+typedef struct { DoublePair value; } NestedDouble;
+NestedDouble wrong_nested_double(NestedDouble p);
+struct DoubleNameClash { double value; };
+typedef double DoubleNameClash;
+typedef DoubleNameClash ClashAlias;
+typedef struct { ClashAlias x; ClashAlias y; } DoubleClashPair;
+DoubleClashPair wrong_double_clash(DoubleClashPair p);
+typedef double RedeclaredDouble;
+typedef RedeclaredDouble EarlyDoubleAlias;
+typedef double RedeclaredDouble __attribute__((aligned(16)));
+typedef struct { RedeclaredDouble x; RedeclaredDouble y; } RedeclaredDoublePair;
+RedeclaredDoublePair wrong_redeclared_double(RedeclaredDoublePair p);
+typedef struct { EarlyDoubleAlias x; EarlyDoubleAlias y; } EarlyDoublePair;
+EarlyDoublePair wrong_early_double(EarlyDoublePair p);
 PackedPair wrong_packed_pair(PackedPair p);
 AlignedPair wrong_aligned_pair(AlignedPair p);
 FloatPair wrong_float_pair(FloatPair p);
@@ -780,6 +816,15 @@ int inspect_packed(Packed *value);
           "wrong_single64";
           "wrong_triple32";
           "wrong_nested_pair";
+          "wrong_aligned_double";
+          "wrong_vector_double";
+          "wrong_const_double";
+          "wrong_packed_double";
+          "wrong_double_triple";
+          "wrong_nested_double";
+          "wrong_double_clash";
+          "wrong_redeclared_double";
+          "wrong_early_double";
           "wrong_alias_pair";
           "wrong_alias_aligned";
           "wrong_typedef_aligned";
@@ -799,11 +844,17 @@ int inspect_packed(Packed *value);
       List.iter
         (fun name ->
           assert_true
-            ("pair32 import guard: " ^ name)
+            ("aggregate import guard: " ^ name)
             (List.mem name names
-            = Haven.Ast.C_abi.supports_pair32
+            = Haven.Ast.C_abi.supports_aggregates
                 (Llvm_target.Target.default_triple ())))
-        [ "pair_argument"; "pair_result"; "pair_callback" ];
+        [
+          "pair_argument";
+          "pair_result";
+          "pair_callback";
+          "double_pair";
+          "double_alias_pair";
+        ];
       assert_true "long double representation guard"
         (List.mem "long_double_api" names = long_double_supported ());
       List.iter

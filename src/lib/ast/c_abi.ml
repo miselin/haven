@@ -1,8 +1,29 @@
-(* The first supported C aggregate class is deliberately exact. Do not extend
+(* The supported C aggregate classes are deliberately exact. Do not extend
    this to similarly sized records without checking the target ABI. *)
-let supports_pair32 triple =
+let supports_aggregates triple =
   match String.split_on_char '-' triple with
   | ("arm64" | "aarch64") :: components -> List.mem "apple" components
   | _ -> false
 
-let is_pair32 = function [ Some 32; Some 32 ] -> true | _ -> false
+type field = Integer of int | Double | Other
+type coercion = Identity | I64 | Double_array
+
+type plan = {
+  argument : coercion;
+  result : coercion;
+  size : int64;
+  align : int;
+}
+
+(* Each supported logical value still occupies one LLVM argument. HFA arguments
+   and results differ, even though their in-memory representation is identical. *)
+let aggregate_plan triple fields =
+  if not (supports_aggregates triple) then None
+  else
+    match fields with
+    | [ Integer 32; Integer 32 ] ->
+        Some { argument = I64; result = I64; size = 8L; align = 4 }
+    | [ Double; Double ] ->
+        Some
+          { argument = Double_array; result = Identity; size = 16L; align = 8 }
+    | _ -> None

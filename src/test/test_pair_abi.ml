@@ -75,30 +75,145 @@ int main(void) {
 }
 |}
 
+let point_header =
+  {|
+#include <CoreGraphics/CGGeometry.h>
+typedef CGPoint (*PointFunction)(CGPoint);
+CGPoint c_point(CGPoint p);
+CGPoint apply_point(PointFunction callback, CGPoint p);
+CGPoint c_stack(double a,double b,double c,double d,double e,double f,double g,CGPoint p,double after);
+int point_tail(int marker, ...);
+CGPoint c_special(void);
+int point_bits(CGPoint p);
+|}
+
+let point_source =
+  {|
+cimport "api.h";
+fn adjust_point(CGPoint p) -> CGPoint { { p.x + 0.5, p.y - 0.25 } }
+pub fn haven_identity(CGPoint p) -> CGPoint { p }
+pub fn haven_point(CGPoint p) -> CGPoint {
+  if p.x < 0.0 { ret adjust_point(p); };
+  adjust_point(p)
+}
+pub fn haven_size(CGSize p) -> CGSize { { p.width + 0.5, p.height - 0.25 } }
+pub fn haven_vector(CGVector p) -> CGVector { { p.dx + 0.5, p.dy - 0.25 } }
+pub impure fn haven_apply(PointFunction callback, CGPoint p) -> CGPoint { callback(p) }
+pub fn haven_stack(f64 a,f64 b,f64 c,f64 d,f64 e,f64 f,f64 g,CGPoint p,f64 after) -> CGPoint {
+  { p.x + a + b + c + d + e + f + g, p.y + after }
+}
+type PointOwner = struct { CGPoint value; };
+extend PointOwner with {
+  construct(CGPoint p) { self->value = p; }
+}
+pub impure fn sut() -> i32 {
+  let CGPoint p = { -17.5, 1.0000000000000002 };
+  let a = c_point(p);
+  if a.x != -17.0 || a.y != 0.7500000000000002 { ret 1; };
+  let b = apply_point(haven_point, p);
+  if b.x != -17.0 || b.y != 0.7500000000000002 { ret 2; };
+  let c = haven_apply(c_point, p);
+  if c.x != -17.0 || c.y != 0.7500000000000002 { ret 3; };
+  let d = c_stack(1.0,2.0,3.0,4.0,5.0,6.0,7.0,p,0.125);
+  if d.x != 10.5 || d.y != 1.1250000000000002 { ret 4; };
+  if point_tail(7,p,p,0.125) != 0 { ret 5; };
+  let owner = rc new! PointOwner(p);
+  if owner->value.x != p.x || owner->value.y != p.y { ret 6; };
+  let PointFunction callback = haven_point;
+  let e = callback(p);
+  if e.x != -17.0 || e.y != 0.7500000000000002 { ret 7; };
+  if point_bits(haven_identity(c_special())) != 0 { ret 8; };
+  if !CGPointEqualToPoint(p,p) || CGPointEqualToPoint(p,a) { ret 9; };
+  0
+}
+|}
+
+let point_harness =
+  {|
+#include "api.h"
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+_Static_assert(sizeof(CGPoint) == 16 && _Alignof(CGPoint) == 8, "CGPoint layout");
+extern int sut(void);
+extern CGPoint haven_identity(CGPoint);
+extern CGPoint haven_point(CGPoint);
+extern CGSize haven_size(CGSize);
+extern CGVector haven_vector(CGVector);
+extern CGPoint haven_apply(PointFunction,CGPoint);
+extern CGPoint haven_stack(double,double,double,double,double,double,double,CGPoint,double);
+CGPoint c_point(CGPoint p) { p.x += 0.5; p.y -= 0.25; return p; }
+CGPoint apply_point(PointFunction callback, CGPoint p) { return callback(p); }
+CGPoint c_stack(double a,double b,double c,double d,double e,double f,double g,CGPoint p,double after) {
+  p.x += a+b+c+d+e+f+g; p.y += after; return p;
+}
+int point_tail(int marker, ...) {
+  va_list args; va_start(args,marker);
+  CGPoint p=va_arg(args,CGPoint), q=va_arg(args,CGPoint);
+  double after=va_arg(args,double); va_end(args);
+  return marker != 7 || p.x != -17.5 || p.y != 1.0000000000000002 ||
+    q.x != p.x || q.y != p.y || after != 0.125;
+}
+CGPoint c_special(void) {
+  const uint64_t bits[2] = {UINT64_C(0x8000000000000000), UINT64_C(0x7ff8000012345678)};
+  CGPoint p; memcpy(&p,bits,sizeof p); return p;
+}
+int point_bits(CGPoint p) {
+  uint64_t bits[2]; memcpy(bits,&p,sizeof p);
+  return bits[0] != UINT64_C(0x8000000000000000) || bits[1] != UINT64_C(0x7ff8000012345678);
+}
+int main(void) {
+  CGPoint p = {-17.5,1.0000000000000002};
+  CGPoint a = haven_point(p);
+  if (a.x != -17.0 || a.y != 0.7500000000000002) return 11;
+  CGPoint b = haven_apply(c_point,p);
+  if (b.x != -17.0 || b.y != 0.7500000000000002) return 12;
+  CGPoint c = haven_stack(1,2,3,4,5,6,7,p,0.125);
+  if (c.x != 10.5 || c.y != 1.1250000000000002) return 13;
+  CGSize s = haven_size((CGSize){p.x,p.y});
+  CGVector v = haven_vector((CGVector){p.x,p.y});
+  if (s.width != a.x || s.height != a.y || v.dx != a.x || v.dy != a.y) return 14;
+  if (point_bits(haven_identity(c_special()))) return 15;
+  return sut();
+}
+|}
+
 let run () =
   List.iter
     (fun target ->
       assert_true
         ("aggregate guard: " ^ target)
-        (not (Haven.Ast.C_abi.supports_pair32 target)))
+        (not (Haven.Ast.C_abi.supports_aggregates target)))
     [
       "aarch64-unknown-linux-gnu";
       "x86_64-apple-darwin";
       "x86_64-unknown-linux-gnu";
     ];
-  assert_true "pair32 exact shape"
-    (Haven.Ast.C_abi.is_pair32 [ Some 32; Some 32 ]);
+  let open Haven.Ast.C_abi in
+  List.iter
+    (fun target ->
+      List.iter
+        (fun fields ->
+          assert_true
+            ("aggregate plan target guard: " ^ target)
+            (aggregate_plan target fields = None))
+        [ [ Integer 32; Integer 32 ]; [ Double; Double ] ])
+    [ "aarch64-unknown-linux-gnu"; "x86_64-apple-darwin" ];
   List.iter
     (fun fields ->
       assert_true "unsupported aggregate shape"
-        (not (Haven.Ast.C_abi.is_pair32 fields)))
+        (aggregate_plan "arm64-apple-darwin" fields = None))
     [
-      [ Some 64 ];
-      [ Some 16; Some 32 ];
-      [ None; None ];
-      [ Some 32; Some 32; Some 32 ];
+      [ Integer 64 ];
+      [ Integer 16; Integer 32 ];
+      [ Other; Other ];
+      [ Integer 32; Integer 32; Integer 32 ];
+      [ Double ];
+      [ Double; Integer 32 ];
+      [ Double; Double; Double ];
     ];
-  if Haven.Ast.C_abi.supports_pair32 (Llvm_target.Target.default_triple ()) then (
+  if Haven.Ast.C_abi.supports_aggregates (Llvm_target.Target.default_triple ())
+  then (
     let ir =
       Test_llvm_ir.emit_ir
         {|
@@ -108,4 +223,18 @@ pub fn identity(Pair32 p) -> Pair32 { p }
     in
     assert_true "Pair32 physical signature"
       (string_contains ir "define i64 @identity(i64");
-    Test_ffi.run_native ~header ~name:"pair32" ~source ~harness ())
+    Test_ffi.run_native ~header ~name:"pair32" ~source ~harness ();
+    let ir =
+      Test_llvm_ir.emit_ir
+        {|
+type DoublePair = struct { f64 x; f64 y; };
+pub fn identity(DoublePair p) -> DoublePair { p }
+|}
+    in
+    assert_true "HFA asymmetric physical signature"
+      (string_contains ir
+         "define %haven.struct.DoublePair @identity([2 x double]");
+    Test_ffi.run_native ~header:point_header ~name:"cgpoint"
+      ~source:point_source ~harness:point_harness
+      ~link_args:[ "-framework"; "CoreGraphics" ]
+      ())
