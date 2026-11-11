@@ -178,6 +178,114 @@ int main(void) {
 }
 |}
 
+let rect_header =
+  {|
+#include <CoreGraphics/CGGeometry.h>
+typedef CGRect (*RectFunction)(CGRect);
+CGRect c_rect(CGRect r);
+CGRect apply_rect(RectFunction callback, CGRect r);
+CGRect c_stack(double a,double b,double c,double d,double e,CGRect r,double after);
+int rect_tail(int marker, ...);
+CGRect c_special(void);
+int rect_bits(CGRect r);
+|}
+
+let rect_source =
+  {|
+cimport "api.h";
+fn adjust_rect(CGRect r) -> CGRect {
+  { { r.origin.x + 0.5, r.origin.y - 0.25 },
+    { r.size.width + 1.0, r.size.height - 2.0 } }
+}
+pub fn haven_identity(CGRect r) -> CGRect { r }
+pub fn haven_rect(CGRect r) -> CGRect { adjust_rect(r) }
+pub impure fn haven_apply(RectFunction callback, CGRect r) -> CGRect { callback(r) }
+pub fn haven_stack(f64 a,f64 b,f64 c,f64 d,f64 e,CGRect r,f64 after) -> CGRect {
+  { { r.origin.x + a + b + c + d + e, r.origin.y + after }, r.size }
+}
+type RectOwner = struct { CGRect value; };
+extend RectOwner with {
+  construct(CGRect r) { self->value = r; }
+}
+pub impure fn sut() -> i32 {
+  let CGRect r = { { -17.5, 1.0000000000000002 }, { 3.25, 8.5 } };
+  let a = c_rect(r);
+  if a.origin.x != -17.0 || a.origin.y != 0.7500000000000002 ||
+     a.size.width != 4.25 || a.size.height != 6.5 { ret 1; };
+  let b = apply_rect(haven_rect, r);
+  if b.origin.x != a.origin.x || b.size.height != a.size.height { ret 2; };
+  let c = haven_apply(c_rect, r);
+  if c.origin.x != a.origin.x || c.size.width != a.size.width { ret 3; };
+  let d = c_stack(1.0,2.0,3.0,4.0,5.0,r,0.125);
+  if d.origin.x != -2.5 || d.origin.y != 1.1250000000000002 ||
+     d.size.width != r.size.width { ret 4; };
+  if rect_tail(7,r,r,0.125) != 0 { ret 5; };
+  let owner = rc new! RectOwner(r);
+  if owner->value.origin.x != r.origin.x ||
+     owner->value.size.height != r.size.height { ret 6; };
+  let RectFunction callback = haven_rect;
+  let e = callback(r);
+  if e.origin.x != a.origin.x || e.size.height != a.size.height { ret 7; };
+  if rect_bits(haven_identity(c_special())) != 0 { ret 8; };
+  if !CGRectContainsPoint(r,r.origin) { ret 9; };
+  0
+}
+|}
+
+let rect_harness =
+  {|
+#include "api.h"
+#include <stdarg.h>
+#include <stdint.h>
+#include <string.h>
+_Static_assert(sizeof(CGRect) == 32 && _Alignof(CGRect) == 8, "CGRect layout");
+extern int sut(void);
+extern CGRect haven_identity(CGRect);
+extern CGRect haven_rect(CGRect);
+extern CGRect haven_apply(RectFunction,CGRect);
+extern CGRect haven_stack(double,double,double,double,double,CGRect,double);
+CGRect c_rect(CGRect r) {
+  r.origin.x += 0.5; r.origin.y -= 0.25;
+  r.size.width += 1.0; r.size.height -= 2.0; return r;
+}
+CGRect apply_rect(RectFunction callback, CGRect r) { return callback(r); }
+CGRect c_stack(double a,double b,double c,double d,double e,CGRect r,double after) {
+  r.origin.x += a+b+c+d+e; r.origin.y += after; return r;
+}
+int rect_tail(int marker, ...) {
+  va_list args; va_start(args,marker);
+  CGRect r=va_arg(args,CGRect), s=va_arg(args,CGRect);
+  double after=va_arg(args,double); va_end(args);
+  return marker != 7 || r.origin.x != -17.5 || r.origin.y != 1.0000000000000002 ||
+    r.size.width != 3.25 || r.size.height != 8.5 ||
+    s.origin.x != r.origin.x || s.size.height != r.size.height || after != 0.125;
+}
+CGRect c_special(void) {
+  const uint64_t bits[4] = {UINT64_C(0x8000000000000000), UINT64_C(0x7ff8000012345678),
+                            UINT64_C(0x3ff0000000000000), UINT64_C(0x4000000000000000)};
+  CGRect r; memcpy(&r,bits,sizeof r); return r;
+}
+int rect_bits(CGRect r) {
+  uint64_t bits[4]; memcpy(bits,&r,sizeof r);
+  return bits[0] != UINT64_C(0x8000000000000000) ||
+    bits[1] != UINT64_C(0x7ff8000012345678) ||
+    bits[2] != UINT64_C(0x3ff0000000000000) ||
+    bits[3] != UINT64_C(0x4000000000000000);
+}
+int main(void) {
+  CGRect r = {{-17.5,1.0000000000000002},{3.25,8.5}};
+  CGRect a = haven_rect(r);
+  if (a.origin.x != -17.0 || a.origin.y != 0.7500000000000002 ||
+      a.size.width != 4.25 || a.size.height != 6.5) return 11;
+  CGRect b = haven_apply(c_rect,r);
+  if (b.origin.x != a.origin.x || b.size.height != a.size.height) return 12;
+  CGRect c = haven_stack(1,2,3,4,5,r,0.125);
+  if (c.origin.x != -2.5 || c.origin.y != 1.1250000000000002) return 13;
+  if (rect_bits(haven_identity(c_special()))) return 14;
+  return sut();
+}
+|}
+
 let run () =
   List.iter
     (fun target ->
@@ -197,7 +305,11 @@ let run () =
           assert_true
             ("aggregate plan target guard: " ^ target)
             (aggregate_plan target fields = None))
-        [ [ Integer 32; Integer 32 ]; [ Double; Double ] ])
+        [
+          [ Integer 32; Integer 32 ];
+          [ Double; Double ];
+          [ Record [ Double; Double ]; Record [ Double; Double ] ];
+        ])
     [ "aarch64-unknown-linux-gnu"; "x86_64-apple-darwin" ];
   List.iter
     (fun fields ->
@@ -211,6 +323,8 @@ let run () =
       [ Double ];
       [ Double; Integer 32 ];
       [ Double; Double; Double ];
+      [ Record [ Double; Double ] ];
+      [ Record [ Integer 32; Integer 32 ]; Record [ Double; Double ] ];
     ];
   if Haven.Ast.C_abi.supports_aggregates (Llvm_target.Target.default_triple ())
   then (
@@ -236,5 +350,19 @@ pub fn identity(DoublePair p) -> DoublePair { p }
          "define %haven.struct.DoublePair @identity([2 x double]");
     Test_ffi.run_native ~header:point_header ~name:"cgpoint"
       ~source:point_source ~harness:point_harness
+      ~link_args:[ "-framework"; "CoreGraphics" ]
+      ();
+    let ir =
+      Test_llvm_ir.emit_ir
+        {|
+type Pair = struct { f64 x; f64 y; };
+type Nested = struct { Pair first; Pair second; };
+pub fn identity(Nested value) -> Nested { value }
+|}
+    in
+    assert_true "nested HFA physical signature"
+      (string_contains ir "@identity([4 x double]");
+    Test_ffi.run_native ~header:rect_header ~name:"cgrect" ~source:rect_source
+      ~harness:rect_harness
       ~link_args:[ "-framework"; "CoreGraphics" ]
       ())

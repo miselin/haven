@@ -823,8 +823,10 @@ let field_decls target_info node_by_id fields =
     | field :: rest -> (
         let name = node_name field in
         let ty_text = Option.value ~default:"" (qual_type field) in
-        if should_skip_exported_name name || not (is_valid_identifier name) then
-          None
+        if
+          should_skip_exported_name name
+          || not (Parser.is_field_identifier name)
+        then None
         else if yojson_bool "isBitfield" field || has_layout_attributes field
         then None
         else if
@@ -1095,9 +1097,42 @@ let plain_double_aliases nodes node_by_id =
       else None)
     nodes
 
+let modified_record_aliases nodes =
+  let tag_names =
+    nodes
+    |> List.filter (fun node -> node_kind node = "RecordDecl")
+    |> List.map node_name
+  in
+  let is_plain_record_alias node =
+    let record_type =
+      match yojson_list "inner" node with
+      | [ child ] when node_kind child = "ElaboratedType" -> (
+          match yojson_list "inner" child with
+          | [ record_type ] -> Some record_type
+          | _ -> None)
+      | [ record_type ] -> Some record_type
+      | _ -> None
+    in
+    Option.fold ~none:false
+      ~some:(fun record_type ->
+        node_kind record_type = "RecordType"
+        && Option.fold ~none:false
+             ~some:(fun decl ->
+               node_kind decl = "RecordDecl" && node_name decl = node_name node)
+             (yojson_member_opt "decl" record_type))
+      record_type
+  in
+  nodes
+  |> List.filter (fun node ->
+      node_kind node = "TypedefDecl"
+      && List.mem (node_name node) tag_names
+      && not (is_plain_record_alias node))
+  |> List.map node_name
+
 (* LLVM aggregate values are not C ABI signatures. Keep unsupported records
-   usable through pointers; admit only the two explicitly proven classes. *)
-let prune_unsupported_function_abis ~allow_aggregates ~double_aliases decls =
+   usable through pointers; admit only the explicitly proven classes. *)
+let prune_unsupported_function_abis ~allow_aggregates ~double_aliases
+    ~modified_record_aliases decls =
   let aliases =
     List.filter_map
       (function CTypeAlias (name, ty) -> Some (name, ty) | _ -> None)
@@ -1108,11 +1143,24 @@ let prune_unsupported_function_abis ~allow_aggregates ~double_aliases decls =
       (function CTypeStruct (name, fields) -> Some (name, fields) | _ -> None)
       decls
   in
-  let abi_field = function
+  let abi_scalar_field = function
     | CInt (_, bits) -> C_abi.Integer bits
     | CDouble -> C_abi.Double
     | CNamed name when List.mem name double_aliases -> C_abi.Double
     | _ -> C_abi.Other
+  in
+  let abi_field = function
+    | CNamed name
+      when not
+             (List.mem_assoc name aliases
+             || List.mem name modified_record_aliases) -> (
+        match List.assoc_opt name records with
+        | Some [ (_, first); (_, second) ]
+          when abi_scalar_field first = C_abi.Double
+               && abi_scalar_field second = C_abi.Double ->
+            C_abi.Record [ C_abi.Double; C_abi.Double ]
+        | _ -> C_abi.Other)
+    | ty -> abi_scalar_field ty
   in
   let rec abi_value seen = function
     | CVoid | CInt _ | CFloat | CDouble | CString | CPointer _ -> true
@@ -1909,6 +1957,7 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                   |> List.map snd
                   |> prune_unsupported_function_abis
                        ~double_aliases:(plain_double_aliases nodes node_by_id)
+                       ~modified_record_aliases:(modified_record_aliases nodes)
                        ~allow_aggregates:
                          (target_info.apple_arm64
                          && C_abi.supports_aggregates

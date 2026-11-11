@@ -5,8 +5,8 @@ let supports_aggregates triple =
   | ("arm64" | "aarch64") :: components -> List.mem "apple" components
   | _ -> false
 
-type field = Integer of int | Double | Other
-type coercion = Identity | I64 | Double_array
+type field = Integer of int | Double | Record of field list | Other
+type coercion = Identity | I64 | Double_array of int
 
 type plan = {
   argument : coercion;
@@ -25,5 +25,18 @@ let aggregate_plan triple fields =
         Some { argument = I64; result = I64; size = 8L; align = 4 }
     | [ Double; Double ] ->
         Some
-          { argument = Double_array; result = Identity; size = 16L; align = 8 }
+          {
+            argument = Double_array 2;
+            result = Identity;
+            size = 16L;
+            align = 8;
+          }
+    | [ Record [ Double; Double ]; Record [ Double; Double ] ] ->
+        Some
+          {
+            argument = Double_array 4;
+            result = Identity;
+            size = 32L;
+            align = 8;
+          }
     | _ -> None

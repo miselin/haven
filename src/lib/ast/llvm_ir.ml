@@ -652,15 +652,25 @@ let build_alloca t ty name =
 let aggregate_abi_plan t resolved =
   Option.bind (Analysis.lookup_struct_fields t.type_env dummy_loc resolved)
     (fun fields ->
+      let abi_field = function
+        | Analysis.ResolvedInt (_, bits) -> C_abi.Integer bits
+        | Analysis.ResolvedF64 -> C_abi.Double
+        | Analysis.ResolvedNamed _ as inner -> (
+            match Analysis.lookup_struct_fields t.type_env dummy_loc inner with
+            | Some [ (_, Analysis.ResolvedF64); (_, Analysis.ResolvedF64) ] ->
+                let ty = llvm_type_of_resolved t inner in
+                if
+                  Llvm_target.DataLayout.abi_size ty t.data_layout = 16L
+                  && Llvm_target.DataLayout.abi_align ty t.data_layout = 8
+                then C_abi.Record [ C_abi.Double; C_abi.Double ]
+                else C_abi.Other
+            | _ -> C_abi.Other)
+        | _ -> C_abi.Other
+      in
       let plan =
         C_abi.aggregate_plan
           (Llvm.target_triple t.llmodule)
-          (List.map
-             (function
-               | _, Analysis.ResolvedInt (_, bits) -> C_abi.Integer bits
-               | _, Analysis.ResolvedF64 -> C_abi.Double
-               | _ -> C_abi.Other)
-             fields)
+          (List.map (fun (_, ty) -> abi_field ty) fields)
       in
       Option.bind plan (fun plan ->
           let ty = llvm_type_of_resolved t resolved in
@@ -679,7 +689,7 @@ let abi_type t ~result resolved =
   match abi_coercion t ~result resolved with
   | C_abi.Identity -> llvm_type_of_resolved t resolved
   | C_abi.I64 -> i64_type t
-  | C_abi.Double_array -> Llvm.array_type (double_type t) 2
+  | C_abi.Double_array count -> Llvm.array_type (double_type t) count
 
 let abi_function_type t ~intrinsic params ret vararg =
   let lower ~result ty =
