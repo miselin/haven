@@ -395,6 +395,74 @@ int main(void) {
 }
 |}
 
+let cairo_header include_dir =
+  Printf.sprintf
+    {|#include "%s/cairo/cairo.h"
+typedef cairo_rectangle_t (*RectangleFunction)(cairo_rectangle_t);
+cairo_rectangle_t c_rectangle(cairo_rectangle_t r);
+cairo_rectangle_t apply_rectangle(RectangleFunction callback, cairo_rectangle_t r);
+|}
+    include_dir
+
+let cairo_source =
+  {|
+cimport "api.h";
+pub fn haven_rectangle(cairo_rectangle_t r) -> cairo_rectangle_t {
+  { r.x + 0.5, r.y - 0.25, r.width + 1.0, r.height - 2.0 }
+}
+pub impure fn haven_apply(RectangleFunction callback, cairo_rectangle_t r) -> cairo_rectangle_t {
+  callback(r)
+}
+pub impure fn sut() -> i32 {
+  let cairo_rectangle_t r = { 1.25, 2.5, 3.75, 4.5 };
+  let a = c_rectangle(r);
+  if a.x != 1.75 || a.y != 2.25 || a.width != 4.75 || a.height != 2.5 { ret 1; };
+  let b = apply_rectangle(haven_rectangle,r);
+  if b.x != a.x || b.y != a.y || b.width != a.width || b.height != a.height { ret 2; };
+  let c = haven_apply(c_rectangle,r);
+  if c.x != a.x || c.y != a.y || c.width != a.width || c.height != a.height { ret 3; };
+  if cairo_version() <= 0 { ret 4; };
+  0
+}
+|}
+
+let cairo_harness =
+  {|
+#include "api.h"
+_Static_assert(sizeof(cairo_rectangle_t) == 32 && _Alignof(cairo_rectangle_t) == 8,
+               "cairo rectangle layout");
+extern int sut(void);
+extern cairo_rectangle_t haven_rectangle(cairo_rectangle_t);
+extern cairo_rectangle_t haven_apply(RectangleFunction,cairo_rectangle_t);
+cairo_rectangle_t c_rectangle(cairo_rectangle_t r) {
+  r.x += 0.5; r.y -= 0.25; r.width += 1.0; r.height -= 2.0; return r;
+}
+cairo_rectangle_t apply_rectangle(RectangleFunction callback, cairo_rectangle_t r) {
+  return callback(r);
+}
+int main(void) {
+  cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,16,16);
+  cairo_t *cr = cairo_create(surface);
+  cairo_rectangle(cr,1.0,2.0,3.0,4.0);
+  cairo_clip(cr);
+  cairo_rectangle_list_t *list = cairo_copy_clip_rectangle_list(cr);
+  int result = 10;
+  if (list->status == CAIRO_STATUS_SUCCESS && list->num_rectangles == 1) {
+    cairo_rectangle_t r = list->rectangles[0];
+    cairo_rectangle_t a = haven_rectangle(r);
+    cairo_rectangle_t b = haven_apply(c_rectangle,r);
+    if (r.x == 1.0 && r.y == 2.0 && r.width == 3.0 && r.height == 4.0 &&
+        a.x == 1.5 && a.y == 1.75 && a.width == 4.0 && a.height == 2.0 &&
+        b.x == a.x && b.y == a.y && b.width == a.width && b.height == a.height)
+      result = sut();
+  }
+  cairo_rectangle_list_destroy(list);
+  cairo_destroy(cr);
+  cairo_surface_destroy(surface);
+  return result;
+}
+|}
+
 let run () =
   List.iter
     (fun target ->
@@ -418,6 +486,7 @@ let run () =
           [ Integer 32; Integer 32 ];
           [ Integer 64; Integer 64 ];
           [ Double; Double ];
+          [ Double; Double; Double; Double ];
           [ Record [ Double; Double ]; Record [ Double; Double ] ];
         ])
     [ "aarch64-unknown-linux-gnu"; "x86_64-apple-darwin" ];
@@ -435,6 +504,7 @@ let run () =
       [ Double ];
       [ Double; Integer 32 ];
       [ Double; Double; Double ];
+      [ Double; Double; Double; Double; Double ];
       [ Record [ Double; Double ] ];
       [ Record [ Integer 32; Integer 32 ]; Record [ Double; Double ] ];
     ];
@@ -490,4 +560,32 @@ pub fn identity(Int64Pair value) -> Int64Pair { value }
     Test_ffi.run_native ~header:range_header ~name:"cfrange"
       ~source:range_source ~harness:range_harness
       ~link_args:[ "-framework"; "CoreFoundation" ]
-      ())
+      ();
+    let ir =
+      Test_llvm_ir.emit_ir
+        {|
+type Rectangle = struct { f64 x; f64 y; f64 width; f64 height; };
+pub fn identity(Rectangle value) -> Rectangle { value }
+|}
+    in
+    assert_true "four-double physical signature"
+      (string_contains ir "@identity([4 x double]");
+    let pkgconfig variable =
+      try
+        let result =
+          Test_rc.run_command_capture ~prog:"pkg-config"
+            ~args:[ "--variable=" ^ variable; "cairo" ]
+        in
+        match result.status with
+        | Unix.WEXITED 0 -> Some (String.trim result.output)
+        | _ -> None
+      with Unix.Unix_error _ -> None
+    in
+    match (pkgconfig "includedir", pkgconfig "libdir") with
+    | Some include_dir, Some lib_dir
+      when Sys.file_exists (Filename.concat include_dir "cairo/cairo.h") ->
+        Test_ffi.run_native ~header:(cairo_header include_dir) ~name:"cairo"
+          ~source:cairo_source ~harness:cairo_harness
+          ~link_args:[ "-I" ^ include_dir; "-L" ^ lib_dir; "-lcairo" ]
+          ()
+    | _ -> ())

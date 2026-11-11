@@ -33,6 +33,14 @@ let aggregate_plan triple fields =
             size = 16L;
             align = 8;
           }
+    | [ Double; Double; Double; Double ] ->
+        Some
+          {
+            argument = Double_array 4;
+            result = Identity;
+            size = 32L;
+            align = 8;
+          }
     | [ Record [ Double; Double ]; Record [ Double; Double ] ] ->
         Some
           {
