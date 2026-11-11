@@ -3,6 +3,62 @@
 cimport "zlib.h";
 cimport "stdio.h";
 
+impure fn streaming_roundtrip() -> i32 {
+    let mut u8[1024] source = zero;
+    let mut u8[2048] compressed = zero;
+    let mut u8[1025] restored = zero;
+    iter each i of 0:1023 { source[i] = as<u8>(i % 256); };
+    restored[1024] = 173;
+    let mut uLong compressed_size = 0;
+    {
+        let mut z_stream encoder = zero;
+        // deflateInit is a C macro; call its exported version/size-checked API.
+        if deflateInit_(ref encoder, Z_BEST_COMPRESSION, ZLIB_VERSION,
+            as<i32>(size<z_stream>)) != Z_OK { ret 1; };
+        defer deflateEnd(ref encoder);
+        encoder.next_in = ref source[0];
+        encoder.avail_in = 1024;
+        let mut i32 status = Z_OK;
+        while status != Z_STREAM_END {
+            let uLong before = encoder.total_out;
+            if before > 2031 { ret 2; };
+            encoder.next_out = ref compressed[before];
+            encoder.avail_out = 17;
+            status = deflate(ref encoder, Z_FINISH);
+            if status != Z_OK && status != Z_STREAM_END { ret 3; };
+            if encoder.total_out <= before { ret 4; };
+        };
+        if encoder.avail_in != 0 || encoder.total_in != 1024 { ret 5; };
+        compressed_size = encoder.total_out;
+    };
+    {
+        let mut z_stream decoder = zero;
+        if inflateInit_(ref decoder, ZLIB_VERSION,
+            as<i32>(size<z_stream>)) != Z_OK { ret 6; };
+        defer inflateEnd(ref decoder);
+        decoder.next_in = ref compressed[0];
+        decoder.avail_in = as<uInt>(compressed_size);
+        let mut i32 status = Z_OK;
+        while status != Z_STREAM_END {
+            let uLong before = decoder.total_out;
+            if before >= 1024 { ret 7; };
+            decoder.next_out = ref restored[before];
+            decoder.avail_out = 23;
+            let uLong remaining = as<uLong>(1024) - before;
+            if remaining < 23 { decoder.avail_out = as<uInt>(remaining); };
+            status = inflate(ref decoder, Z_NO_FLUSH);
+            if status != Z_OK && status != Z_STREAM_END { ret 8; };
+            if decoder.total_out <= before { ret 9; };
+        };
+        if decoder.total_out != 1024 || decoder.total_in != compressed_size ||
+            decoder.avail_in != 0 { ret 10; };
+    };
+    iter each i of 0:1023 { if restored[i] != source[i] { ret 11; }; };
+    if restored[1024] != 173 { ret 12; };
+    printf("streaming: 1024 -> %lu -> 1024 bytes, 17/23-byte output windows\n", compressed_size);
+    0
+}
+
 pub impure fn main() -> i32 {
     let mut source = gc new u8[1024];
     let compressed = rc new u8[2048];
@@ -55,5 +111,7 @@ pub impure fn main() -> i32 {
     };
     printf("round trip: %lu -> %lu -> %lu bytes\n", source_size, compressed_size, source_size);
     printf("rejected: short compression/output buffers, corrupt/truncated streams\n");
+    let stream_status = streaming_roundtrip();
+    if stream_status != 0 { ret 20 + stream_status; };
     0
 }

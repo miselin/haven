@@ -20,6 +20,16 @@ let run () =
   assert_true "modulo formatting retains a single percent"
     (string_contains modulo "i % 256");
   assert_true "modulo formatter roundtrip" (format modulo = modulo);
+  let state_field =
+    format
+      "type Stream = struct { i32 state; }; pub state Stream stream = zero; \
+       pub impure fn update(Stream* p) -> i32 { stream.state = 7; p->state = \
+       stream.state; p->state }"
+  in
+  assert_true "state field formatter roundtrip"
+    (format state_field = state_field);
+  assert_parse_error_contains "state remains reserved outside fields"
+    "parse error" "fn f() -> i32 { let state = 7; state }";
   let lease_source =
     "pub impure fn f(rc i32* p) -> i32 { unsafe with p as void* raw { raw; }; \
      unsafe with p as raw { raw; }; 0 }"
