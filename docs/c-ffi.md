@@ -12,8 +12,12 @@ the executable.
   definitions, and direct/indirect calls: Apple AArch64 and x86 SysV extend
   at the call boundary; Linux AArch64 leaves extension to the callee.
 - Raw pointers, nested pointers, and pointer-to-pointer output parameters.
-- Fixed-array typedefs, including nested indexing through array and pointer
-  aliases such as FFTW's `fftw_complex` (`double[2]`).
+- Fixed-array typedefs and multidimensional arrays, including nested indexing
+  through array and pointer aliases such as FFTW's `fftw_complex` (`double[2]`).
+  C row-major index order is preserved. Haven's array suffixes build from the
+  inside out, so C `double[3][4]` imports as `f64[4][3]` and is still indexed
+  as `matrix[row][column]`. Rebuild objects using multidimensional C arrays:
+  earlier compilers reversed the dimensions and used incorrect row strides.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
@@ -335,6 +339,30 @@ implicit. The example zeroes bins above 16 and divides the inverse output by
 Plans retain their buffer pointers across calls, so these buffers are fixed
 stack arrays, not managed raw leases. Deferred plan destruction runs before
 the arrays leave scope, including on early returns.
+
+[`examples/ffi/lcms_hdr.hv`](../examples/ffi/lcms_hdr.hv) adds an MHC2 HDR
+calibration tag to an sRGB ICC profile using Little CMS 2. It fills the public
+`cmsMHC2Type` record, including its `double[3][4]` matrix, saves the profile to a
+fixed stack buffer and reopens it. Use an existing Little CMS 2 installation
+with MHC2 tag support and development headers. For Homebrew:
+
+```sh
+haven examples/ffi/lcms_hdr.hv -I /opt/homebrew/opt/little-cms2/include \
+  --Xl -L/opt/homebrew/opt/little-cms2/lib --Xl -llcms2 -o /tmp/haven-lcms-hdr
+/tmp/haven-lcms-hdr
+```
+
+Adjust the paths for other installations. Success prints the calibration range,
+0.125 to 1,000 nits, and the encoded profile size. The example checks all 12
+matrix values and both entries of each curve after reopening. It also checks
+the matrix's big-endian fixed-point representation in the serialized tag,
+independently verifying the four-double C row stride. It does not install or
+apply the profile to a display, and writes no files.
+
+Little CMS owns both profiles and the decoded tag; deferred profile cleanup
+releases that storage. The source curves and encoded bytes are fixed stack
+arrays whose scope encloses all library calls and profile cleanup. No managed
+raw lease is retained by C.
 
 [`examples/ffi/cairo_landscape.hv`](../examples/ffi/cairo_landscape.hv) renders a
 1200 × 900 ridgeline poster to PNG using Cairo's public API. Haven computes the

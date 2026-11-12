@@ -572,10 +572,21 @@ let rec parse_c_type target_info text =
   if String.equal text "" then failwith "empty C type"
   else
     match split_array_suffix text with
-    | Some (before, size_text) when not (String.equal before "") ->
-        let inner = parse_c_type target_info before in
-        if String.equal size_text "" then CPointer inner
-        else CArray (inner, int_of_string size_text)
+    | Some (before, _) when not (String.equal before "") ->
+        let rec dimensions text sizes =
+          match split_array_suffix text with
+          | Some (before, size) when not (String.equal before "") ->
+              dimensions before (size :: sizes)
+          | _ -> (parse_c_type target_info text, sizes)
+        in
+        let inner, sizes = dimensions text [] in
+        (* C's leftmost dimension is outermost; Haven's type suffixes build
+           arrays from the inside out. *)
+        List.fold_right
+          (fun size inner ->
+            if String.equal size "" then CPointer inner
+            else CArray (inner, int_of_string size))
+          sizes inner
     | _ -> (
         match split_call_suffix text with
         | Some (before, args_text) ->
