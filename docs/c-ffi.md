@@ -18,6 +18,11 @@ the executable.
   inside out, so C `double[3][4]` imports as `f64[4][3]` and is still indexed
   as `matrix[row][column]`. Rebuild objects using multidimensional C arrays:
   earlier compilers reversed the dimensions and used incorrect row strides.
+- Pointers to fixed arrays in record fields, parameters, and typedefs, including
+  multidimensional pointees. C `double (*)[4]` imports as `f64[4]*`, preserving
+  its four-double row stride rather than treating it as an array of pointers.
+  Pointer typedefs can also be returned by functions. Pointers to incomplete
+  arrays and more complex grouped declarators remain unsupported.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
@@ -142,9 +147,9 @@ pointer-taking APIs can be imported, but by-value APIs and field access are
 unavailable. Use C accessor functions or a wrapper instead. The same applies
 to records containing unsupported field types.
 
-Ordinary C records can be used through pointers. Fields named `size` or `state`
+Ordinary C records can be used through pointers. Fields named `size`, `state`, or `map`
 are accessible even though these words are reserved elsewhere in Haven. This
-includes zlib's `z_stream` and its internal-state pointer. On Apple AArch64,
+includes zlib's `z_stream` and Potrace's bitmap and curve records. On Apple AArch64,
 these exact classes also support by-value parameters and returns:
 
 - **Pair32:** two direct 32-bit unqualified C integer fields, with ordinary
@@ -411,3 +416,32 @@ times and both stationary-tone amplitudes before writing its 1200 × 850 image.
 The horizontal axis shows each window's start time, the vertical axis shows
 frequency from 0 to 3,072 Hz, and color shows amplitude from -75 to 0 dBFS.
 On Linux, adjust the library paths and add `--Xl -lm`.
+
+[`examples/ffi/potrace_cairo.hv`](../examples/ffi/potrace_cairo.hv) traces a packed
+128 × 128 monochrome bitmap with Potrace, then renders the original pixels and
+the fitted vector contours side by side using Cairo. It reads Potrace's
+`potrace_dpoint_t (*c)[3]` field directly as `curve.c[segment][point]`, including
+both cubic Bézier and corner segments. With existing Homebrew installations:
+
+```sh
+haven examples/ffi/potrace_cairo.hv --O2 \
+  -I /opt/homebrew/opt/potrace/include \
+  -I /opt/homebrew/opt/cairo/include/cairo \
+  --Xl -L/opt/homebrew/opt/potrace/lib --Xl -lpotrace \
+  --Xl -L/opt/homebrew/opt/cairo/lib --Xl -lcairo \
+  -o /tmp/haven-potrace
+/tmp/haven-potrace /tmp/haven-potrace.png
+```
+
+Adjust the paths for other installations. The optional argument selects the
+1200 × 760 PNG path; the default is `haven-potrace.png`. The program checks
+Potrace's status, the three expected contours, both segment kinds, and the
+control-point bounds before writing. Cairo's even-odd fill preserves the hole
+inside the ring. No C wrapper or aggregate-by-value ABI is needed.
+
+The bitmap uses native `potrace_word` storage with most-significant-bit-first
+pixels, not byte-packed image data. Its fixed stack buffer stays alive through
+tracing and cleanup. Potrace owns the linked paths, segment tags, and control
+points; `potrace_state_free` releases them after drawing. Cairo objects and
+Potrace's default parameter object also use deferred cleanup. Potrace's library
+is GPL-licensed; account for its license when distributing linked applications.

@@ -1,0 +1,126 @@
+// Requires Potrace and Cairo. See docs/c-ffi.md for build commands.
+cimport "potracelib.h";
+cimport "cairo.h";
+cimport "stdio.h";
+
+fn ink(i32 x, i32 y) -> u1 {
+    let dx = x - 64;
+    let dy = y - 55;
+    let radius = dx * dx + dy * dy;
+    let ring = radius <= 47 * 47 && radius >= 38 * 38;
+    let mountain = y >= 32 && y <= 80 && dx * 2 >= 32 - y && dx * 2 <= y - 32;
+    ring || mountain
+}
+
+impure fn draw_trace(cairo_t* cr, potrace_state_t* trace) -> i32 {
+    let mut path = trace->plist;
+    let mut i32 paths = 0;
+    let mut i32 curves = 0;
+    let mut i32 corners = 0;
+    while path != nil {
+        let potrace_curve_t curve = path->curve;
+        if curve.n <= 0 || curve.tag == nil || curve.c == nil { ret 1; };
+        // Potrace's last endpoint is the start of this closed contour.
+        cairo_move_to(cr, curve.c[curve.n - 1][2].x, curve.c[curve.n - 1][2].y);
+        iter each segment of 0:(curve.n - 1) {
+            let tag = curve.tag[segment];
+            if tag != POTRACE_CURVETO && tag != POTRACE_CORNER { ret 2; };
+            // Corner segments leave control point zero unused.
+            let first = if tag == POTRACE_CORNER { 1 } else { 0 };
+            iter each point of first:2 {
+                let p = curve.c[segment][point];
+                if p.x != p.x || p.y != p.y || p.x < -1.0 || p.x > 129.0 ||
+                    p.y < -1.0 || p.y > 129.0 { ret 3; };
+            };
+            if tag == POTRACE_CORNER {
+                cairo_line_to(cr, curve.c[segment][1].x, curve.c[segment][1].y);
+                cairo_line_to(cr, curve.c[segment][2].x, curve.c[segment][2].y);
+                corners = corners + 1;
+            } else {
+                cairo_curve_to(cr, curve.c[segment][0].x, curve.c[segment][0].y,
+                    curve.c[segment][1].x, curve.c[segment][1].y,
+                    curve.c[segment][2].x, curve.c[segment][2].y);
+                curves = curves + 1;
+            };
+        };
+        cairo_close_path(cr);
+        paths = paths + 1;
+        path = path->next;
+    };
+    // Two ring contours and one disconnected triangle exercise holes and corners.
+    if paths != 3 || curves == 0 || corners == 0 { ret 4; };
+    cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+    cairo_fill(cr);
+    printf("traced: %d contours, %d cubic segments, %d corner segments\n", paths, curves, corners);
+    0
+}
+
+pub impure fn main(i32 argc, cstr[1]* argv) -> i32 {
+    let cstr output = if argc > 1 { argv[1][0] } else { "haven-potrace.png" };
+    let i32 bits = as<i32>(size<potrace_word> * 8);
+    if bits != 32 && bits != 64 { ret 1; };
+    let i32 stride = 128 / bits;
+    let mut potrace_word[512] words = zero;
+    iter each y of 0:127 {
+        iter each x of 0:127 {
+            if ink(x, y) {
+                let index = y * stride + x / bits;
+                words[index] = words[index] | (as<potrace_word>(1) << as<potrace_word>(bits - 1 - x % bits));
+            };
+        };
+    };
+    let potrace_bitmap_t bitmap = { 128, 128, stride, ref words[0] };
+    let params = potrace_param_default();
+    if params == nil { ret 2; };
+    defer potrace_param_free(params);
+    let trace = potrace_trace(params, ref bitmap);
+    if trace == nil { ret 3; };
+    defer potrace_state_free(trace);
+    if trace->status != POTRACE_STATUS_OK { ret 4; };
+
+    let surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1200, 760);
+    defer cairo_surface_destroy(surface);
+    if cairo_surface_status(surface) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret 5; };
+    let cr = cairo_create(surface);
+    defer cairo_destroy(cr);
+    if cairo_status(cr) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret 6; };
+    cairo_set_source_rgb(cr, 0.96, 0.94, 0.88);
+    cairo_paint(cr);
+    cairo_set_source_rgb(cr, 0.08, 0.23, 0.28);
+    cairo_select_font_face(cr, "serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 52.0);
+    cairo_move_to(cr, 48.0, 78.0);
+    cairo_show_text(cr, "Raster to curves");
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 15.0);
+    cairo_move_to(cr, 48.0, 125.0);
+    cairo_show_text(cr, "01 / PACKED BITMAP");
+    cairo_move_to(cr, 640.0, 125.0);
+    cairo_show_text(cr, "02 / POTRACE BEZIER CONTOURS");
+    iter each y of 0:127 {
+        iter each x of 0:127 {
+            if ink(x, y) {
+                cairo_rectangle(cr, 48.0 + as<f64>(x) * 4.0, 160.0 + as<f64>(y) * 4.0, 4.0, 4.0);
+            };
+        };
+    };
+    cairo_fill(cr);
+    cairo_save(cr);
+    cairo_translate(cr, 640.0, 160.0);
+    cairo_scale(cr, 4.0, 4.0);
+    let result = draw_trace(cr, trace);
+    cairo_restore(cr);
+    if result != 0 { ret 10 + result; };
+    cairo_move_to(cr, 48.0, 716.0);
+    cairo_show_text(cr, "128 x 128 / 1 BIT PER PIXEL");
+    cairo_move_to(cr, 640.0, 716.0);
+    cairo_show_text(cr, "HAVEN + POTRACE + CAIRO / C FFI");
+    if cairo_status(cr) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret 7; };
+    let status = cairo_surface_write_to_png(surface, output);
+    if status != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) {
+        printf("%s: %s\n", output, cairo_status_to_string(status));
+        ret 8;
+    };
+    printf("wrote %s (1200 x 760)\n", output);
+    0
+}
