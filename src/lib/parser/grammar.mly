@@ -430,6 +430,7 @@ field_identifier:
   | SIZE { mk_id "size" $startpos $endpos }
   | STATE { mk_id "state" $startpos $endpos }
   | MAP { mk_id "map" $startpos $endpos }
+  | DATA { mk_id "data" $startpos $endpos }
   ;
 
 (** TYPES **)

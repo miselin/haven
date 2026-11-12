@@ -917,10 +917,10 @@ module Semantic = struct
         check_expression state env loop_depth field.value.target;
         if field.value.arrow then
           match expr_annotation state field.value.target with
-          | Some { inferred_type = Some ty; _ } -> (
-              match ty.value with
-              | Core.ManagedType _ | Core.PointerType _ | Core.CellType _ -> ()
-              | _ ->
+          | Some { resolved_type = Some ty; _ } -> (
+              match resolved_deref_once ty with
+              | Some _ -> ()
+              | None ->
                   add_diagnostic state Error field.loc
                     "arrow field access requires a pointer-like target")
           | _ -> ())

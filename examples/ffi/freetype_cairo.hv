@@ -1,0 +1,145 @@
+// Requires FreeType and Cairo. See docs/c-ffi.md for build commands.
+cimport "freetype/freetype.h";
+cimport "cairo.h";
+cimport "stdio.h";
+
+impure fn paint_glyph(cairo_t* cr, FT_GlyphSlot glyph, f64 x, f64 baseline) -> i32 {
+    let FT_Bitmap bitmap = glyph->bitmap;
+    if bitmap.width == 0 || bitmap.rows == 0 { ret 0; };
+    // This example uses FreeType's ordinary 256-level, top-down gray raster.
+    if bitmap.pixel_mode != as<u8>(FT_PIXEL_MODE_GRAY) || bitmap.num_grays != 256 ||
+        bitmap.width > 2048 || bitmap.rows > 2048 || bitmap.pitch < as<i32>(bitmap.width) ||
+        bitmap.buffer == nil { ret -1; };
+    let i32 width = as<i32>(bitmap.width);
+    let i32 height = as<i32>(bitmap.rows);
+    let mask = cairo_image_surface_create(CAIRO_FORMAT_A8, width, height);
+    defer cairo_surface_destroy(mask);
+    if cairo_surface_status(mask) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret -2; };
+    cairo_surface_flush(mask);
+    let mut pixels = cairo_image_surface_get_data(mask);
+    let stride = cairo_image_surface_get_stride(mask);
+    if pixels == nil || stride < width { ret -3; };
+    let mut i32 partial = 0;
+    iter each row of 0:(height - 1) {
+        iter each column of 0:(width - 1) {
+            let u8 coverage = bitmap.buffer[row * bitmap.pitch + column];
+            pixels[row * stride + column] = coverage;
+            if coverage != 0 && coverage != 255 { partial = partial + 1; };
+        };
+    };
+    cairo_surface_mark_dirty(mask);
+    let pattern = cairo_pattern_create_for_surface(mask);
+    defer cairo_pattern_destroy(pattern);
+    if cairo_pattern_status(pattern) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret -4; };
+    // Keep the small specimen's original coverage pixels visible when enlarged.
+    cairo_pattern_set_filter(pattern, CAIRO_FILTER_NEAREST);
+    cairo_save(cr);
+    cairo_translate(cr, x + as<f64>(glyph->bitmap_left),
+        baseline - as<f64>(glyph->bitmap_top));
+    cairo_mask(cr, pattern);
+    cairo_restore(cr);
+    partial
+}
+
+impure fn draw_word(cairo_t* cr, FT_Face face, cstr text, u32 pixels,
+    f64 x, f64 baseline) -> i32 {
+    if FT_Set_Pixel_Sizes(face, 0, pixels) != 0 { ret -1; };
+    let mut FT_UInt previous = 0;
+    let mut f64 pen = x;
+    let mut i32 partial = 0;
+    let mut u64 index = 0;
+    let text_length = length(text);
+    while index < text_length {
+        // ASCII only: shaping, bidirectional text and UTF-8 decoding are separate.
+        let glyph_index = FT_Get_Char_Index(face, as<FT_ULong>(text[index]));
+        if glyph_index == 0 { ret -2; };
+        let mut FT_Vector kerning = zero;
+        if FT_Get_Kerning(face, previous, glyph_index, FT_KERNING_DEFAULT, ref kerning) != 0 { ret -3; };
+        pen = pen + as<f64>(kerning.x) / 64.0;
+        if FT_Load_Glyph(face, glyph_index, FT_LOAD_RENDER) != 0 { ret -4; };
+        let FT_GlyphSlot glyph = face->glyph;
+        if glyph == nil || glyph->advance.x <= 0 { ret -5; };
+        let count = paint_glyph(cr, glyph, pen, baseline);
+        if count < 0 { ret count - 10; };
+        partial = partial + count;
+        pen = pen + as<f64>(glyph->advance.x) / 64.0;
+        previous = glyph_index;
+        index = index + 1;
+    };
+    partial
+}
+
+pub impure fn main(i32 argc, cstr[1]* argv) -> i32 {
+    if argc < 2 {
+        printf("usage: %s font-file [output.png]\n", argv[0][0]);
+        ret 1;
+    };
+    let cstr output = if argc > 2 { argv[2][0] } else { "haven-freetype.png" };
+    let mut FT_Library library = nil;
+    if FT_Init_FreeType(ref library) != 0 { ret 2; };
+    defer FT_Done_FreeType(library);
+    let mut FT_Face face = nil;
+    let error = FT_New_Face(library, argv[1][0], 0, ref face);
+    if error != 0 {
+        printf("cannot open font %s (FreeType error %d)\n", argv[1][0], error);
+        ret 3;
+    };
+    defer FT_Done_Face(face);
+    if (face->face_flags & FT_FACE_FLAG_SCALABLE) == 0 { ret 4; };
+
+    let surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1200, 760);
+    defer cairo_surface_destroy(surface);
+    if cairo_surface_status(surface) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret 5; };
+    let cr = cairo_create(surface);
+    defer cairo_destroy(cr);
+    if cairo_status(cr) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret 6; };
+    cairo_set_source_rgb(cr, 0.96, 0.94, 0.88);
+    cairo_paint(cr);
+    cairo_set_source_rgb(cr, 0.16, 0.22, 0.20);
+    cairo_select_font_face(cr, "serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 54.0);
+    cairo_move_to(cr, 56.0, 88.0);
+    cairo_show_text(cr, "Type, in Haven.");
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 14.0);
+    cairo_move_to(cr, 58.0, 128.0);
+    cairo_show_text(cr, "FREETYPE / NATIVE C FFI / NO WRAPPER");
+    cairo_set_line_width(cr, 1.0);
+    cairo_move_to(cr, 56.0, 166.0);
+    cairo_line_to(cr, 1144.0, 166.0);
+    cairo_stroke(cr);
+
+    let large = draw_word(cr, face, "Haven", 128, 56.0, 350.0);
+    if large <= 0 { ret 7; };
+    cairo_move_to(cr, 58.0, 410.0);
+    cairo_show_text(cr, "01 / 128 PX / ORIGINAL RASTER");
+    cairo_save(cr);
+    cairo_translate(cr, 880.0, 350.0);
+    cairo_scale(cr, 16.0, 16.0);
+    cairo_set_source_rgb(cr, 0.68, 0.27, 0.13);
+    let small = draw_word(cr, face, "a", 14, 0.0, 0.0);
+    cairo_restore(cr);
+    if small <= 0 { ret 8; };
+    cairo_move_to(cr, 824.0, 410.0);
+    cairo_show_text(cr, "02 / 14 PX / ENLARGED 16X");
+    cairo_set_source_rgb(cr, 0.68, 0.27, 0.13);
+    let line = draw_word(cr, face, "Raster to texture.", 54, 58.0, 552.0);
+    if line <= 0 { ret 9; };
+    cairo_set_source_rgb(cr, 0.16, 0.22, 0.20);
+    cairo_move_to(cr, 58.0, 642.0);
+    cairo_show_text(cr, "Glyph bearings. Kerning. 26.6 advances. Eight-bit coverage.");
+    cairo_move_to(cr, 58.0, 672.0);
+    cairo_show_text(cr, "FreeType owns the glyphs; Haven copies their pixels into Cairo alpha masks.");
+    cairo_move_to(cr, 58.0, 716.0);
+    let name = FT_Get_Postscript_Name(face);
+    if name != nil { cairo_show_text(cr, name); };
+    if cairo_status(cr) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret 10; };
+    let status = cairo_surface_write_to_png(surface, output);
+    if status != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) {
+        printf("%s: %s\n", output, cairo_status_to_string(status));
+        ret 11;
+    };
+    printf("rasterized: %d antialiased edge pixels across three text runs\n", large + small + line);
+    printf("wrote %s (1200 x 760)\n", output);
+    0
+}

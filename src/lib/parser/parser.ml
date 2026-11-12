@@ -95,7 +95,7 @@ let is_identifier s =
   with Failure _ | Invalid_argument _ -> false
 
 let is_field_identifier s =
-  is_identifier s || s = "size" || s = "state" || s = "map"
+  is_identifier s || s = "size" || s = "state" || s = "map" || s = "data"
 
 let store_token st tok =
   st.prev_token <- st.last_token;
