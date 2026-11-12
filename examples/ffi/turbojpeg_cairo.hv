@@ -1,0 +1,178 @@
+// Requires TurboJPEG 3 and Cairo. See docs/c-ffi.md for build commands.
+cimport "turbojpeg.h";
+cimport "cairo.h";
+cimport "math.h";
+cimport "stdio.h";
+
+impure fn scene(u8* pixels, i32 format) -> void {
+    let mut u8* destination = pixels;
+    // These are header-local static arrays, indexed by a runtime parameter.
+    let step = tjPixelSize[format];
+    let red = tjRedOffset[format];
+    let green = tjGreenOffset[format];
+    let blue = tjBlueOffset[format];
+    iter each y of 0:127 {
+        iter each x of 0:127 {
+            let f64 dx = as<f64>(x) - 63.5;
+            let f64 dy = as<f64>(y) - 56.0;
+            let f64 radius = sqrt(dx * dx + dy * dy);
+            let mut f64 r = 125.0 + 90.0 * sin(as<f64>(x) * 0.070) + 35.0 * sin(radius * 0.70);
+            let mut f64 g = 125.0 + 90.0 * sin(as<f64>(y) * 0.070) + 35.0 * cos(radius * 0.70);
+            let mut f64 b = 125.0 + 90.0 * cos(as<f64>(x + y) * 0.050) + 35.0 * sin(radius * 0.50);
+            if y > 103 {
+                let f64 check = as<f64>((x / 3 + y / 3) % 2);
+                r = 35.0 + 205.0 * check;
+                g = 60.0 + 165.0 * check;
+                b = 85.0 + 110.0 * check;
+            };
+            let index = (y * 128 + x) * step;
+            destination[index + red] = as<u8>(r);
+            destination[index + green] = as<u8>(g);
+            destination[index + blue] = as<u8>(b);
+        };
+    };
+}
+
+impure fn paint(cairo_t* cr, u8* pixels, i32 format, f64 x) -> i32 {
+    let image = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 128, 128);
+    defer cairo_surface_destroy(image);
+    if cairo_surface_status(image) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret 1; };
+    cairo_surface_flush(image);
+    let mut words = as<u32*>(cairo_image_surface_get_data(image));
+    let stride = cairo_image_surface_get_stride(image) / 4;
+    if words == nil || stride < 128 { ret 1; };
+    iter each row of 0:127 {
+        iter each column of 0:127 {
+            let offset = (row * 128 + column) * tjPixelSize[format];
+            // Cairo RGB24 stores native-endian 0x00RRGGBB words.
+            words[row * stride + column] =
+                (as<u32>(pixels[offset + tjRedOffset[format]]) << 16) |
+                (as<u32>(pixels[offset + tjGreenOffset[format]]) << 8) |
+                as<u32>(pixels[offset + tjBlueOffset[format]]);
+        };
+    };
+    cairo_surface_mark_dirty(image);
+    cairo_save(cr);
+    defer cairo_restore(cr);
+    cairo_translate(cr, x, 154.0);
+    cairo_scale(cr, 2.75, 2.75);
+    cairo_set_source_surface(cr, image, 0.0, 0.0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_NEAREST);
+    cairo_rectangle(cr, 0.0, 0.0, 128.0, 128.0);
+    cairo_fill(cr);
+    0
+}
+
+impure fn label(cairo_t* cr, f64 x, f64 y, cstr text) -> void {
+    cairo_move_to(cr, x, y);
+    cairo_show_text(cr, text);
+}
+
+impure fn number(cairo_t* cr, u32 value) -> void {
+    let cstr[10] digits = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
+    let mut u32 divisor = 1;
+    while value / divisor >= 10 { divisor = divisor * 10; };
+    while divisor > 0 {
+        cairo_show_text(cr, digits[(value / divisor) % 10]);
+        divisor = divisor / 10;
+    };
+}
+
+pub impure fn main(i32 argc, cstr[1]* argv) -> i32 {
+    let cstr output = if argc > 1 { argv[1][0] } else { "haven-jpeg.png" };
+    let i32 format = TJPF_BGR;
+    if tjPixelSize[format] != 3 || tjRedOffset[TJPF_GRAY] != -1 { ret 1; };
+    // One guard byte on either side of each 128 x 128 BGR image.
+    let mut u8[49154] original = zero;
+    let mut u8[49154] decoded = zero;
+    original[0] = 73; original[49153] = 251;
+    decoded[0] = 117; decoded[49153] = 239;
+    scene(ref original[1], format);
+
+    let encoder = tj3InitVersion(TJINIT_COMPRESS, TURBOJPEG_VERSION_NUMBER);
+    if encoder == nil { printf("encoder: %s\n", tj3GetErrorStr(nil)); ret 2; };
+    defer tj3Destroy(encoder);
+    let decoder = tj3InitVersion(TJINIT_DECOMPRESS, TURBOJPEG_VERSION_NUMBER);
+    if decoder == nil { printf("decoder: %s\n", tj3GetErrorStr(nil)); ret 2; };
+    defer tj3Destroy(decoder);
+    // Keep all color samples so this comparison isolates quantization quality.
+    if tj3Set(encoder, TJPARAM_SUBSAMP, TJSAMP_444) != 0 { ret 2; };
+
+    let surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1200, 660);
+    defer cairo_surface_destroy(surface);
+    if cairo_surface_status(surface) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret 3; };
+    let cr = cairo_create(surface);
+    defer cairo_destroy(cr);
+    if cairo_status(cr) != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) { ret 3; };
+    cairo_set_source_rgb(cr, 0.96, 0.94, 0.88);
+    cairo_paint(cr);
+    if paint(cr, ref original[1], format, 48.0) != 0 { ret 3; };
+    cairo_set_source_rgb(cr, 0.08, 0.20, 0.24);
+    cairo_select_font_face(cr, "serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 46.0);
+    label(cr, 48.0, 72.0, "The price of detail");
+    cairo_select_font_face(cr, "sans-serif", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+    cairo_set_font_size(cr, 14.0);
+    label(cr, 50.0, 106.0, "TURBOJPEG + CAIRO   /   ONE SOURCE, TWO QUANTIZATION LEVELS   /   4:4:4 COLOR");
+    cairo_set_font_size(cr, 22.0);
+    label(cr, 48.0, 542.0, "01   Original BGR");
+    cairo_set_font_size(cr, 14.0);
+    label(cr, 48.0, 569.0, "49152 bytes / 128 x 128 pixels");
+
+    let mut size_t low_size = 0;
+    let mut f64 low_error = 0.0;
+    iter each pass of 0:1 {
+        let i32 quality = if pass == 0 { 15 } else { 90 };
+        let mut u8* jpeg = nil;
+        let mut size_t jpeg_size = 0;
+        if tj3Set(encoder, TJPARAM_QUALITY, quality) != 0 { ret 4; };
+        let result = tj3Compress8(encoder, ref original[1], 128, 0, 128, format, ref jpeg, ref jpeg_size);
+        // The library may allocate output even when compression reports an error.
+        defer tj3Free(as<void*>(jpeg));
+        if result != 0 || jpeg == nil {
+            printf("compress: %s\n", tj3GetErrorStr(encoder)); ret 4;
+        };
+        if jpeg_size < 100 || jpeg_size >= 49152 { ret 5; };
+        if tj3DecompressHeader(decoder, jpeg, jpeg_size) != 0 ||
+            tj3Get(decoder, TJPARAM_JPEGWIDTH) != 128 ||
+            tj3Get(decoder, TJPARAM_JPEGHEIGHT) != 128 { ret 5; };
+        if tj3Decompress8(decoder, jpeg, jpeg_size, ref decoded[1], 0, format) != 0 {
+            printf("decompress: %s\n", tj3GetErrorStr(decoder)); ret 5;
+        };
+        if original[0] != 73 || original[49153] != 251 ||
+            decoded[0] != 117 || decoded[49153] != 239 { ret 6; };
+        let mut f64 error = 0.0;
+        iter each i of 1:49152 {
+            error = error + fabs(as<f64>(decoded[i]) - as<f64>(original[i]));
+        };
+        error = error / 49152.0;
+        if error != error || error <= 0.0 || error > 35.0 { ret 7; };
+        if pass == 0 { low_size = jpeg_size; low_error = error; }
+        else { if jpeg_size <= low_size || error >= low_error || error > 5.0 { ret 7; }; };
+        let f64 x = 424.0 + as<f64>(pass) * 376.0;
+        if paint(cr, ref decoded[1], format, x) != 0 { ret 3; };
+        cairo_set_font_size(cr, 22.0);
+        label(cr, x, 542.0, if pass == 0 { "02   JPEG / quality 15" } else { "03   JPEG / quality 90" });
+        cairo_set_font_size(cr, 14.0);
+        cairo_move_to(cr, x, 569.0);
+        number(cr, as<u32>(jpeg_size)); cairo_show_text(cr, " bytes / mean error ");
+        let u32 tenths = as<u32>(error * 10.0);
+        number(cr, tenths / 10); cairo_show_text(cr, "."); number(cr, tenths % 10);
+        cairo_show_text(cr, " of 255");
+        printf("quality %d: %zu bytes, mean absolute error %.3f / 255\n", quality, jpeg_size, error);
+    };
+    cairo_set_line_width(cr, 1.0);
+    cairo_move_to(cr, 48.0, 600.0); cairo_line_to(cr, 1152.0, 600.0); cairo_stroke(cr);
+    cairo_set_font_size(cr, 13.0);
+    label(cr, 48.0, 628.0, "Radial waves + three-pixel checks / enlarged with nearest-neighbor sampling / error measured against uncompressed bytes");
+    let status = cairo_status(cr);
+    if status != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) {
+        printf("drawing: %s\n", cairo_status_to_string(status)); ret 3;
+    };
+    let written = cairo_surface_write_to_png(surface, output);
+    if written != as<cairo_status_t>(CAIRO_STATUS_SUCCESS) {
+        printf("%s: %s\n", output, cairo_status_to_string(written)); ret 8;
+    };
+    printf("wrote %s (1200 x 660)\n", output);
+    0
+}

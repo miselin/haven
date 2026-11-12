@@ -32,6 +32,15 @@ the executable.
   including qualified typedefs, arrays, and constant pointer objects. Other
   globals import as mutable `state`; `const char *` is a mutable pointer,
   while `char *const` is an immutable pointer.
+- Header-local `static const` integer tables, including TurboJPEG's pixel-size
+  and channel-offset arrays. These become private immutable copies, so separately
+  compiled Haven objects can import the same header without symbol collisions.
+  Supported tables have a direct, one-dimensional builtin integer element type
+  and a full initializer of representable integer literals, optionally signed
+  or parenthesized. Clang resolves fully specified designated initializers into
+  element order. Typedef element/array types, partial initializers, arithmetic
+  expressions, wrapping conversions, layout attributes, and thread-local tables
+  remain omitted, as do other static objects.
 - Complete C enums whose backing integer and ordinary layout Clang can verify,
   including narrow fixed-base enums, signed/unsigned 64-bit values, aliases,
   and implicit enumerators. Standalone anonymous enums also export their
@@ -98,7 +107,8 @@ The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
 callbacks, narrow scalar returns in both directions, double precision,
-external globals, integer and floating macro types and values, string macro
+external globals, private header tables across multiple object files,
+integer and floating macro types and values, string macro
 bytes, unsigned conversion boundaries, and NaN/signed-zero behavior. Run it
 without the slower ownership/native suites:
 
@@ -481,3 +491,33 @@ stride. Cairo owns the mask storage; it is flushed before writing and marked
 dirty afterward. Deferred cleanup destroys each temporary mask, then the drawing
 context and output surface, then the font face and library. No managed raw lease
 is retained by either library.
+
+[`examples/ffi/turbojpeg_cairo.hv`](../examples/ffi/turbojpeg_cairo.hv) compares
+TurboJPEG quality 15 and 90 against a synthetic 128 × 128 BGR source. It indexes
+the header's `static const` pixel-size and channel-offset arrays directly to
+pack pixels and convert them to Cairo's native RGB24 words. No C wrapper is
+required. With existing Homebrew installations of TurboJPEG 3 and Cairo:
+
+```sh
+haven examples/ffi/turbojpeg_cairo.hv --O2 \
+  -I /opt/homebrew/opt/jpeg-turbo/include \
+  -I /opt/homebrew/opt/cairo/include/cairo \
+  --Xl -L/opt/homebrew/opt/jpeg-turbo/lib --Xl -lturbojpeg \
+  --Xl -L/opt/homebrew/opt/cairo/lib --Xl -lcairo \
+  -o /tmp/haven-jpeg
+/tmp/haven-jpeg /tmp/haven-jpeg.png
+```
+
+Adjust library paths on other systems; Linux also requires `--Xl -lm`.
+The optional argument selects the 1200 × 660 PNG path; the default is
+`haven-jpeg.png`. The contact sheet shows the original and both decoded images,
+with compressed sizes and mean absolute byte errors. Full 4:4:4 color sampling
+keeps the comparison focused on quantization. Nearest-neighbor enlargement
+keeps the decoded pixels visible.
+
+Before writing, the program checks decoded dimensions, guard bytes around both
+image buffers, finite error bounds, and that quality 90 produces a larger JPEG
+with lower error. It prints each JPEG's byte count and measured error. The two
+fixed stack buffers use about 96 KiB together. TurboJPEG owns its compressed
+output buffers, released with `tj3Free`; deferred cleanup also destroys codec
+handles and Cairo objects. Neither library retains a managed raw lease.
