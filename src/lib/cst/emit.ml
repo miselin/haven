@@ -88,7 +88,7 @@ let binary_op_string = function
   | Subtract -> "-"
   | Multiply -> "*"
   | Divide -> "/"
-  | Modulo -> "%%"
+  | Modulo -> "%"
   | LeftShift -> "<<"
   | RightShift -> ">>"
   | IsEqual -> "=="

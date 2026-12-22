@@ -16,6 +16,10 @@ let run () =
       (Haven.Parser.parse_string source)
   in
   let formatted = format f64_source in
+  let modulo = format "fn byte(i32 i) -> u8 { as<u8>(i % 256) }" in
+  assert_true "modulo formatting retains a single percent"
+    (string_contains modulo "i % 256");
+  assert_true "modulo formatter roundtrip" (format modulo = modulo);
   let lease_source =
     "pub impure fn f(rc i32* p) -> i32 { unsafe with p as void* raw { raw; }; \
      unsafe with p as raw { raw; }; 0 }"
