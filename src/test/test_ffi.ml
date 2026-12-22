@@ -502,6 +502,18 @@ typedef double Complex[2];
 typedef Complex ComplexAlias;
 typedef ComplexAlias *ComplexPointer;
 ComplexPointer mutate_complex(ComplexAlias *values);
+typedef double Matrix[3][4];
+typedef double (*RowPointer)[4];
+typedef struct {
+  double direct[3][4];
+  Matrix aliased;
+  int cube[2][3][4];
+  double (*map)[4];
+  int (*planes)[3][4];
+  int guard;
+} ArrayRecord;
+int check_arrays(ArrayRecord *record, unsigned long long haven_size);
+RowPointer mutate_rows(double (*rows)[4]);
 extern const int frozen_global;
 typedef const int ReadonlyInt;
 extern ReadonlyInt aliased_global;
@@ -566,6 +578,24 @@ pub impure fn sut() -> i32 {
       spectrum[2][0] != 73.0 { ret 16; };
   bins[0][1] = -4.0;
   if spectrum[0][1] != -4.0 { ret 17; };
+  let mut ArrayRecord arrays = zero;
+  arrays.direct[1][0] = 17.0;
+  arrays.direct[2][3] = 42.0;
+  arrays.aliased[1][0] = -17.0;
+  arrays.aliased[2][3] = -42.0;
+  arrays.cube[1][0][0] = -73;
+  arrays.cube[1][2][3] = 1234;
+  arrays.map = ref arrays.direct[0];
+  arrays.planes = ref arrays.cube[0];
+  arrays.guard = 251;
+  if check_arrays(ref arrays, size<ArrayRecord>) != 0 { ret 18; };
+  if arrays.direct[0][3] != 1.25 || arrays.aliased[2][0] != -1.25 ||
+      arrays.cube[0][2][3] != -117 || arrays.guard != 251 { ret 19; };
+  let mut RowPointer rows = mutate_rows(arrays.map);
+  if rows == nil || rows[2][3] != 73.0 || arrays.direct[2][3] != 73.0 { ret 20; };
+  rows[1][2] = -251.0;
+  arrays.planes[1][2][1] = 65001;
+  if arrays.direct[1][2] != -251.0 || arrays.cube[1][2][1] != 65001 { ret 21; };
   0
 }
 |}
@@ -602,6 +632,22 @@ int check_sample(Sample *sample, unsigned long long haven_size) {
   sample->value = 73;
   sample->state = &state;
   return 0;
+}
+int check_arrays(ArrayRecord *record, unsigned long long haven_size) {
+  if (haven_size != sizeof(*record) || record->direct[1][0] != 17.0 ||
+      record->direct[2][3] != 42.0 || record->aliased[1][0] != -17.0 ||
+      record->aliased[2][3] != -42.0 || record->cube[1][0][0] != -73 ||
+      record->cube[1][2][3] != 1234 || record->map != record->direct ||
+      record->planes != record->cube || record->guard != 251) return 1;
+  record->direct[0][3] = 1.25;
+  record->aliased[2][0] = -1.25;
+  record->cube[0][2][3] = -117;
+  return 0;
+}
+RowPointer mutate_rows(double (*rows)[4]) {
+  if (rows[1][0] != 17.0 || rows[2][3] != 42.0) return NULL;
+  rows[2][3] = 73.0;
+  return rows;
 }
 ComplexPointer mutate_complex(ComplexAlias *values) {
   if (values[0][0] != 16777217.0 || values[0][1] != 0.0 ||
@@ -787,6 +833,8 @@ typedef struct { unsigned int flag : 1; int value; } Bits;
 typedef struct __attribute__((packed)) { char tag; int value; } Packed;
 typedef struct __attribute__((aligned(32))) { int value; } Aligned;
 typedef struct { int length; char bytes[]; } Flexible;
+typedef double (*IncompleteRows)[];
+int wrong_incomplete_rows(IncompleteRows value);
 typedef struct { double value; } Wide;
 typedef struct { int x; int y; } Point;
 int pair_argument(Point value);
@@ -1007,6 +1055,7 @@ int inspect_packed(Packed *value);
           "wrong_packed";
           "wrong_aligned";
           "wrong_flexible";
+          "wrong_incomplete_rows";
           "wrong_wide";
         ];
       List.iter

@@ -12,8 +12,17 @@ the executable.
   definitions, and direct/indirect calls: Apple AArch64 and x86 SysV extend
   at the call boundary; Linux AArch64 leaves extension to the callee.
 - Raw pointers, nested pointers, and pointer-to-pointer output parameters.
-- Fixed-array typedefs, including nested indexing through array and pointer
-  aliases such as FFTW's `fftw_complex` (`double[2]`).
+- Fixed-array typedefs and multidimensional arrays, including nested indexing
+  through array and pointer aliases such as FFTW's `fftw_complex` (`double[2]`).
+  C row-major index order is preserved. Haven's array suffixes build from the
+  inside out, so C `double[3][4]` imports as `f64[4][3]` and is still indexed
+  as `matrix[row][column]`. Rebuild objects using multidimensional C arrays:
+  earlier compilers reversed the dimensions and used incorrect row strides.
+- Pointers to fixed arrays in record fields, parameters, and typedefs, including
+  multidimensional pointees. C `double (*)[4]` imports as `f64[4]*`, preserving
+  its four-double row stride rather than treating it as an array of pointers.
+  Pointer typedefs can also be returned by functions. Pointers to incomplete
+  arrays and more complex grouped declarators remain unsupported.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
@@ -138,9 +147,9 @@ pointer-taking APIs can be imported, but by-value APIs and field access are
 unavailable. Use C accessor functions or a wrapper instead. The same applies
 to records containing unsupported field types.
 
-Ordinary C records can be used through pointers. Fields named `size` or `state`
+Ordinary C records can be used through pointers. Fields named `size`, `state`, or `map`
 are accessible even though these words are reserved elsewhere in Haven. This
-includes zlib's `z_stream` and its internal-state pointer. On Apple AArch64,
+includes zlib's `z_stream` and Potrace's bitmap and curve records. On Apple AArch64,
 these exact classes also support by-value parameters and returns:
 
 - **Pair32:** two direct 32-bit unqualified C integer fields, with ordinary
@@ -336,6 +345,30 @@ Plans retain their buffer pointers across calls, so these buffers are fixed
 stack arrays, not managed raw leases. Deferred plan destruction runs before
 the arrays leave scope, including on early returns.
 
+[`examples/ffi/lcms_hdr.hv`](../examples/ffi/lcms_hdr.hv) adds an MHC2 HDR
+calibration tag to an sRGB ICC profile using Little CMS 2. It fills the public
+`cmsMHC2Type` record, including its `double[3][4]` matrix, saves the profile to a
+fixed stack buffer and reopens it. Use an existing Little CMS 2 installation
+with MHC2 tag support and development headers. For Homebrew:
+
+```sh
+haven examples/ffi/lcms_hdr.hv -I /opt/homebrew/opt/little-cms2/include \
+  --Xl -L/opt/homebrew/opt/little-cms2/lib --Xl -llcms2 -o /tmp/haven-lcms-hdr
+/tmp/haven-lcms-hdr
+```
+
+Adjust the paths for other installations. Success prints the calibration range,
+0.125 to 1,000 nits, and the encoded profile size. The example checks all 12
+matrix values and both entries of each curve after reopening. It also checks
+the matrix's big-endian fixed-point representation in the serialized tag,
+independently verifying the four-double C row stride. It does not install or
+apply the profile to a display, and writes no files.
+
+Little CMS owns both profiles and the decoded tag; deferred profile cleanup
+releases that storage. The source curves and encoded bytes are fixed stack
+arrays whose scope encloses all library calls and profile cleanup. No managed
+raw lease is retained by C.
+
 [`examples/ffi/cairo_landscape.hv`](../examples/ffi/cairo_landscape.hv) renders a
 1200 × 900 ridgeline poster to PNG using Cairo's public API. Haven computes the
 ridge paths; Cairo handles gradients, clipping, antialiasing, text and PNG
@@ -383,3 +416,32 @@ times and both stationary-tone amplitudes before writing its 1200 × 850 image.
 The horizontal axis shows each window's start time, the vertical axis shows
 frequency from 0 to 3,072 Hz, and color shows amplitude from -75 to 0 dBFS.
 On Linux, adjust the library paths and add `--Xl -lm`.
+
+[`examples/ffi/potrace_cairo.hv`](../examples/ffi/potrace_cairo.hv) traces a packed
+128 × 128 monochrome bitmap with Potrace, then renders the original pixels and
+the fitted vector contours side by side using Cairo. It reads Potrace's
+`potrace_dpoint_t (*c)[3]` field directly as `curve.c[segment][point]`, including
+both cubic Bézier and corner segments. With existing Homebrew installations:
+
+```sh
+haven examples/ffi/potrace_cairo.hv --O2 \
+  -I /opt/homebrew/opt/potrace/include \
+  -I /opt/homebrew/opt/cairo/include/cairo \
+  --Xl -L/opt/homebrew/opt/potrace/lib --Xl -lpotrace \
+  --Xl -L/opt/homebrew/opt/cairo/lib --Xl -lcairo \
+  -o /tmp/haven-potrace
+/tmp/haven-potrace /tmp/haven-potrace.png
+```
+
+Adjust the paths for other installations. The optional argument selects the
+1200 × 760 PNG path; the default is `haven-potrace.png`. The program checks
+Potrace's status, the three expected contours, both segment kinds, and the
+control-point bounds before writing. Cairo's even-odd fill preserves the hole
+inside the ring. No C wrapper or aggregate-by-value ABI is needed.
+
+The bitmap uses native `potrace_word` storage with most-significant-bit-first
+pixels, not byte-packed image data. Its fixed stack buffer stays alive through
+tracing and cleanup. Potrace owns the linked paths, segment tags, and control
+points; `potrace_state_free` releases them after drawing. Cairo objects and
+Potrace's default parameter object also use deferred cleanup. Potrace's library
+is GPL-licensed; account for its license when distributing linked applications.

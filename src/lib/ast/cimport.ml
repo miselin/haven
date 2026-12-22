@@ -572,10 +572,40 @@ let rec parse_c_type target_info text =
   if String.equal text "" then failwith "empty C type"
   else
     match split_array_suffix text with
-    | Some (before, size_text) when not (String.equal before "") ->
-        let inner = parse_c_type target_info before in
-        if String.equal size_text "" then CPointer inner
-        else CArray (inner, int_of_string size_text)
+    | Some (before, _) when not (String.equal before "") ->
+        let rec dimensions text sizes =
+          match split_array_suffix text with
+          | Some (before, size) when not (String.equal before "") ->
+              dimensions before (size :: sizes)
+          | _ -> (text, sizes)
+        in
+        let base, sizes = dimensions text [] in
+        let inner, pointers =
+          match split_call_suffix base with
+          | Some (before, stars)
+            when stars <> ""
+                 && String.for_all (fun ch -> ch = '*' || ch = ' ') stars ->
+              if List.mem "" sizes then failwith "pointer to incomplete C array";
+              ( parse_c_type target_info before,
+                String.fold_left
+                  (fun count ch -> if ch = '*' then count + 1 else count)
+                  0 stars )
+          | _ -> (parse_c_type target_info base, 0)
+        in
+        (* C's leftmost dimension is outermost; Haven's type suffixes build
+           arrays from the inside out. Grouped pointers wrap the whole array,
+           unlike the element pointers in double *[3]. *)
+        let array =
+          List.fold_right
+            (fun size inner ->
+              if String.equal size "" then CPointer inner
+              else CArray (inner, int_of_string size))
+            sizes inner
+        in
+        let rec wrap count ty =
+          if count = 0 then ty else wrap (count - 1) (CPointer ty)
+        in
+        wrap pointers array
     | _ -> (
         match split_call_suffix text with
         | Some (before, args_text) ->
