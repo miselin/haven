@@ -198,7 +198,7 @@ type_primary ::= 'list' type_primary
               | type_vararg_function
               | IDENT
 
-builtin_type ::= NUMERIC_TYPE | VEC_TYPE | MAT_TYPE | 'float' | 'void' | 'str' | 'cstr'
+builtin_type ::= NUMERIC_TYPE | VEC_TYPE | MAT_TYPE | 'float' | 'f64' | 'void' | 'str' | 'cstr'
 
 type_cell ::= 'Cell' '<' type '>'
 

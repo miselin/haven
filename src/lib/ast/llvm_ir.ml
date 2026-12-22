@@ -106,6 +106,7 @@ let rec mangle_resolved_ty = function
         | Unsigned -> 'u')
         bits
   | ResolvedFloat -> "f32"
+  | ResolvedF64 -> "f64"
   | ResolvedString -> "str"
   | ResolvedVoid -> "void"
   | ResolvedManaged (kind, inner) ->
@@ -197,6 +198,36 @@ let dummy_loc = { Loc.start_pos = Lexing.dummy_pos; end_pos = Lexing.dummy_pos }
 let const_i32 t value = Llvm.const_int (i32_type t) value
 let llvm_vector_type t dimension = Llvm.vector_type (float_type t) dimension
 
+let c_abi_extends_narrow_integers triple =
+  let components = String.split_on_char '-' triple in
+  match components with
+  | arch :: _ ->
+      List.mem "apple" components
+      || List.mem arch [ "x86_64"; "i386"; "i686" ]
+         && List.mem "linux" components
+  | [] -> false
+
+(* The C ABI requires narrow integer values to arrive/return extended in
+   their argument register. Truncating an LLVM i32 to i8 is not enough:
+   without these attributes C may observe 251 instead of signed -5. Keep
+   declarations, definitions and indirect call sites in agreement. *)
+let add_integer_abi_attrs t add_attr value params ret =
+  let add index = function
+    | Analysis.ResolvedInt (signedness, bits) when bits < 32 ->
+        let name =
+          match signedness with
+          | Haven_token.Token.Signed -> "signext"
+          | Haven_token.Token.Unsigned -> "zeroext"
+        in
+        add_attr value (Llvm.create_enum_attr t.context name 0L) index
+    | _ -> ()
+  in
+  (* AAPCS64 on Linux leaves extension to the callee; Apple AArch64 and
+     x86 SysV instead require the caller to extend. *)
+  if c_abi_extends_narrow_integers (Llvm.target_triple t.llmodule) then (
+    add Llvm.AttrIndex.Return ret;
+    List.iteri (fun index ty -> add (Llvm.AttrIndex.Param index) ty) params)
+
 let llvm_matrix_flat_type t (mat : Haven_token.Token.mat_type) =
   llvm_vector_type t (mat.rows * mat.columns)
 
@@ -245,6 +276,7 @@ let function_resolved_type t (fn : Core.function_decl) =
 let llvm_intrinsic_suffix ?loc = function
   | Analysis.ResolvedInt (_, bits) -> Printf.sprintf "i%d" bits
   | Analysis.ResolvedFloat -> "f32"
+  | Analysis.ResolvedF64 -> "f64"
   | Analysis.ResolvedPointer _ -> "p0"
   | Analysis.ResolvedVec vec ->
       Printf.sprintf "v%df32" vec.Haven_token.Token.dimension
@@ -275,6 +307,7 @@ let sequence_type t =
 let rec llvm_type_of_resolved t ?loc = function
   | Analysis.ResolvedInt (_, bits) -> Llvm.integer_type t.context bits
   | ResolvedFloat -> float_type t
+  | ResolvedF64 -> double_type t
   | ResolvedString -> ptr_type t
   | ResolvedVoid -> void_type t
   | ResolvedManaged _ | ResolvedPointer _ | ResolvedCell _ | ResolvedFunction _
@@ -616,6 +649,55 @@ let build_alloca t ty name =
   Llvm.position_at_end current_block t.builder;
   slot
 
+let uses_pair32_abi t resolved =
+  C_abi.supports_pair32 (Llvm.target_triple t.llmodule)
+  && Option.fold ~none:false
+       ~some:(fun fields ->
+         C_abi.is_pair32
+           (List.map
+              (function
+                | _, Analysis.ResolvedInt (_, bits) -> Some bits | _ -> None)
+              fields)
+         && Llvm_target.DataLayout.abi_size
+              (llvm_type_of_resolved t resolved)
+              t.data_layout
+            = 8L
+         && Llvm_target.DataLayout.abi_align
+              (llvm_type_of_resolved t resolved)
+              t.data_layout
+            = 4)
+       (Analysis.lookup_struct_fields t.type_env dummy_loc resolved)
+
+let abi_type t resolved =
+  if uses_pair32_abi t resolved then i64_type t
+  else llvm_type_of_resolved t resolved
+
+let abi_function_type t ~intrinsic params ret vararg =
+  let lower ty =
+    if intrinsic then llvm_type_of_resolved t ty else abi_type t ty
+  in
+  let params = Array.of_list (List.map lower params) in
+  if vararg then Llvm.var_arg_function_type (lower ret) params
+  else Llvm.function_type (lower ret) params
+
+let pack_abi_value t resolved value =
+  if not (uses_pair32_abi t resolved) then value
+  else
+    (* Exact eight-byte objects only. An i64 scratch slot provides sufficient
+       alignment without reading padding beyond the source object. *)
+    let slot = build_alloca t (i64_type t) "abi.pack" in
+    ignore (Llvm.build_store value slot t.builder);
+    Llvm.build_load (i64_type t) slot "abi.i64" t.builder
+
+let unpack_abi_value t resolved value =
+  if not (uses_pair32_abi t resolved) then value
+  else
+    let slot = build_alloca t (i64_type t) "abi.unpack" in
+    ignore (Llvm.build_store value slot t.builder);
+    Llvm.build_load
+      (llvm_type_of_resolved t resolved)
+      slot "abi.record" t.builder
+
 let create_string_literal t value =
   let name = Printf.sprintf ".str.%d" t.next_string_id in
   t.next_string_id <- t.next_string_id + 1;
@@ -664,6 +746,33 @@ let constant_is_signed = function
   | Analysis.ResolvedInt (Haven_token.Token.Signed, _) -> true
   | _ -> false
 
+let normalize_integer_constant source value =
+  match source with
+  | Analysis.ResolvedInt (Haven_token.Token.Unsigned, bits) when bits < 64 ->
+      Int64.logand value (Int64.pred (Int64.shift_left 1L bits))
+  | _ -> value
+
+let integer_constant_as_float source value =
+  let value = normalize_integer_constant source value in
+  match source with
+  | Analysis.ResolvedInt (Haven_token.Token.Unsigned, 64) when value < 0L ->
+      float_of_string (Printf.sprintf "%Lu" value)
+  | _ -> Int64.to_float value
+
+let float_constant_as_integer target value =
+  match target with
+  | Analysis.ResolvedInt (signedness, bits) when bits <= 64 ->
+      let value = Float.trunc value in
+      let signed = signedness = Haven_token.Token.Signed in
+      let bound = 2. ** float_of_int (if signed then bits - 1 else bits) in
+      let minimum = if signed then -.bound else 0.0 in
+      if (not (Float.is_finite value)) || value < minimum || value >= bound then
+        None
+      else if (not signed) && bits = 64 && value >= 2. ** 63. then
+        Some (Int64.logor Int64.min_int (Int64.of_float (value -. (2. ** 63.))))
+      else Some (Int64.of_float value)
+  | _ -> None
+
 let constant_cast t value source target =
   if Analysis.equal_resolved_type source target then Some value
   else
@@ -673,21 +782,30 @@ let constant_cast t value source target =
           (fun constant ->
             Llvm.const_of_int64
               (Llvm.integer_type t.context bits)
-              constant
+              (normalize_integer_constant source constant)
               (constant_is_signed source))
           (Llvm.int64_of_const value)
-    | Analysis.ResolvedInt _, Analysis.ResolvedFloat ->
+    | Analysis.ResolvedInt _, (Analysis.ResolvedFloat | Analysis.ResolvedF64) ->
         Option.map
           (fun constant ->
-            Llvm.const_float (float_type t) (Int64.to_float constant))
+            Llvm.const_float
+              (llvm_type_of_resolved t target)
+              (integer_constant_as_float source constant))
           (Llvm.int64_of_const value)
-    | Analysis.ResolvedFloat, Analysis.ResolvedInt (_, bits) ->
+    | ( (Analysis.ResolvedFloat | Analysis.ResolvedF64),
+        Analysis.ResolvedInt (_, bits) ) ->
+        Option.bind (Llvm.float_of_const value) (fun constant ->
+            Option.map
+              (fun integer ->
+                Llvm.const_of_int64
+                  (Llvm.integer_type t.context bits)
+                  integer
+                  (constant_is_signed target))
+              (float_constant_as_integer target constant))
+    | ( (Analysis.ResolvedFloat | Analysis.ResolvedF64),
+        (Analysis.ResolvedFloat | Analysis.ResolvedF64) ) ->
         Option.map
-          (fun constant ->
-            Llvm.const_of_int64
-              (Llvm.integer_type t.context bits)
-              (Int64.of_float constant)
-              (constant_is_signed target))
+          (Llvm.const_float (llvm_type_of_resolved t target))
           (Llvm.float_of_const value)
     | source, target
       when Analysis.resolved_is_pointerish source
@@ -754,10 +872,13 @@ and constant_of_literal t loc resolved (lit : Core.literal) =
         (Llvm.const_int
            (Llvm.integer_type t.context bits)
            (if value then 1 else 0))
-  | Core.Integer value, Analysis.ResolvedFloat ->
-      Some (Llvm.const_float (float_type t) (float_of_int value))
-  | Core.Float value, Analysis.ResolvedFloat ->
-      Some (Llvm.const_float (float_type t) value)
+  | Core.Integer value, (Analysis.ResolvedFloat | Analysis.ResolvedF64) ->
+      Some
+        (Llvm.const_float
+           (llvm_type_of_resolved t resolved)
+           (float_of_int value))
+  | Core.Float value, (Analysis.ResolvedFloat | Analysis.ResolvedF64) ->
+      Some (Llvm.const_float (llvm_type_of_resolved t resolved) value)
   | Core.Char value, Analysis.ResolvedInt (_, bits) ->
       Some (Llvm.const_int (Llvm.integer_type t.context bits) (Char.code value))
   | Core.String value, Analysis.ResolvedString ->
@@ -767,7 +888,9 @@ and constant_of_literal t loc resolved (lit : Core.literal) =
   | Core.Enum enum_lit, Analysis.ResolvedNamed _ ->
       constant_of_enum_literal t loc resolved enum_lit
   | Core.Vector vec, Analysis.ResolvedVec _ ->
-      let values = List.map (constant_of_expr t) vec.value.elements in
+      let values =
+        List.map (constant_for_type t Analysis.ResolvedFloat) vec.value.elements
+      in
       if List.for_all Option.is_some values then
         Some (Llvm.const_vector (Array.of_list (List.map Option.get values)))
       else None
@@ -817,10 +940,27 @@ and constant_of_enum_literal t loc resolved (enum_lit : Core.enum_literal) =
       Some (Llvm.const_int (i32_type t) tag)
   | Some (_, _ :: _) | None -> None
 
+and constant_for_type t target expr =
+  Option.bind (constant_of_expr t expr) (fun value ->
+      let source = expr_resolved_type t expr in
+      match constant_cast t value source target with
+      | Some value -> Some value
+      | None -> (
+          match Analysis.lookup_struct_fields t.type_env expr.loc target with
+          | Some [ (_, field_ty) ]
+            when Analysis.resolved_compatible source field_ty ->
+              Option.map
+                (fun field ->
+                  Llvm.const_named_struct
+                    (llvm_type_of_resolved t target)
+                    [| field |])
+                (constant_cast t value source field_ty)
+          | _ -> None))
+
 and constant_of_initializer t loc resolved init =
   match resolved with
   | Analysis.ResolvedArray (inner, _) ->
-      let elements = List.map (constant_of_expr t) init.value.exprs in
+      let elements = List.map (constant_for_type t inner) init.value.exprs in
       if List.for_all Option.is_some elements then
         let element_ty = llvm_type_of_resolved t inner in
         Some
@@ -829,8 +969,12 @@ and constant_of_initializer t loc resolved init =
       else None
   | Analysis.ResolvedNamed _ as struct_ty -> (
       match Analysis.lookup_struct_fields t.type_env loc struct_ty with
-      | Some _fields ->
-          let elements = List.map (constant_of_expr t) init.value.exprs in
+      | Some fields ->
+          let elements =
+            List.map2
+              (fun expr (_, ty) -> constant_for_type t ty expr)
+              init.value.exprs fields
+          in
           if List.for_all Option.is_some elements then
             let llvm_ty = llvm_type_of_resolved t struct_ty in
             Some
@@ -839,12 +983,16 @@ and constant_of_initializer t loc resolved init =
           else None
       | None -> None)
   | Analysis.ResolvedVec _ ->
-      let elements = List.map (constant_of_expr t) init.value.exprs in
+      let elements =
+        List.map (constant_for_type t Analysis.ResolvedFloat) init.value.exprs
+      in
       if List.for_all Option.is_some elements then
         Some (Llvm.const_vector (Array.of_list (List.map Option.get elements)))
       else None
   | Analysis.ResolvedMatrix mat ->
-      let elements = List.map (constant_of_expr t) init.value.exprs in
+      let elements =
+        List.map (constant_for_type t Analysis.ResolvedFloat) init.value.exprs
+      in
       if List.for_all Option.is_some elements then
         Some
           (Llvm.const_bitcast
@@ -870,7 +1018,9 @@ let resolved_is_signed = function
   | Analysis.ResolvedInt (Haven_token.Token.Signed, _) -> true
   | _ -> false
 
-let resolved_is_float = function Analysis.ResolvedFloat -> true | _ -> false
+let resolved_is_float = function
+  | Analysis.ResolvedFloat | Analysis.ResolvedF64 -> true
+  | _ -> false
 
 let emit_cast t value source target =
   if Analysis.equal_resolved_type source target then value
@@ -885,12 +1035,29 @@ let emit_cast t value source target =
             Llvm.build_sext value dest_ty "sext" t.builder
           else Llvm.build_zext value dest_ty "zext" t.builder
         else Llvm.build_trunc value dest_ty "trunc" t.builder
-    | Analysis.ResolvedInt _, Analysis.ResolvedFloat ->
-        Llvm.build_sitofp value (float_type t) "sitofp" t.builder
-    | Analysis.ResolvedFloat, Analysis.ResolvedInt (_, bits) ->
-        Llvm.build_fptosi value
-          (Llvm.integer_type t.context bits)
-          "fptosi" t.builder
+    | Analysis.ResolvedInt _, (Analysis.ResolvedFloat | Analysis.ResolvedF64) ->
+        if resolved_is_signed source then
+          Llvm.build_sitofp value
+            (llvm_type_of_resolved t target)
+            "sitofp" t.builder
+        else
+          Llvm.build_uitofp value
+            (llvm_type_of_resolved t target)
+            "uitofp" t.builder
+    | ( (Analysis.ResolvedFloat | Analysis.ResolvedF64),
+        Analysis.ResolvedInt (_, bits) ) ->
+        if resolved_is_signed target then
+          Llvm.build_fptosi value
+            (Llvm.integer_type t.context bits)
+            "fptosi" t.builder
+        else
+          Llvm.build_fptoui value
+            (Llvm.integer_type t.context bits)
+            "fptoui" t.builder
+    | Analysis.ResolvedFloat, Analysis.ResolvedF64 ->
+        Llvm.build_fpext value (double_type t) "fpext" t.builder
+    | Analysis.ResolvedF64, Analysis.ResolvedFloat ->
+        Llvm.build_fptrunc value (float_type t) "fptrunc" t.builder
     | source, target
       when Analysis.resolved_is_pointerish source
            && Analysis.resolved_is_pointerish target ->
@@ -936,10 +1103,13 @@ let emit_lifecycle_call t _resolved (fn_decl : Core.function_decl) storage
       | self_param :: extra_param_tys
         when Analysis.resolved_is_pointerish self_param
              && List.length extra_param_tys = List.length extra_args ->
-          ignore
-            (Llvm.build_call fn_type fn
-               (Array.of_list (storage :: extra_args))
-               "" t.builder)
+          let args =
+            List.map2 (pack_abi_value t) params (storage :: extra_args)
+          in
+          let call =
+            Llvm.build_call fn_type fn (Array.of_list args) "" t.builder
+          in
+          add_integer_abi_attrs t Llvm.add_call_site_attr call params ret
       | self_param :: _ when not (Analysis.resolved_is_pointerish self_param) ->
           fail ~loc:fn_decl.loc
             "lifecycle hook %s self parameter must be pointer-like"
@@ -1274,7 +1444,7 @@ let rec emit_ownership_on_storage ?(root = false) t kind resolved storage =
       emit_ownership_on_named ~root t kind named storage
   | Analysis.ResolvedPointer _ | Analysis.ResolvedCell _
   | Analysis.ResolvedString | Analysis.ResolvedInt _ | Analysis.ResolvedFloat
-  | Analysis.ResolvedVoid | Analysis.ResolvedFunction _
+  | Analysis.ResolvedF64 | Analysis.ResolvedVoid | Analysis.ResolvedFunction _
   | Analysis.ResolvedGenericParam _ ->
       ()
   | Analysis.ResolvedVec _ | Analysis.ResolvedMatrix _
@@ -1526,9 +1696,9 @@ let emit_to_bool t (expr : Core.expression) value =
       Llvm.build_icmp Llvm.Icmp.Ne value
         (Llvm.const_int (Llvm.type_of value) 0)
         "tobool" t.builder
-  | Analysis.ResolvedFloat ->
-      Llvm.build_fcmp Llvm.Fcmp.One value
-        (Llvm.const_float (float_type t) 0.0)
+  | Analysis.ResolvedFloat | Analysis.ResolvedF64 ->
+      Llvm.build_fcmp Llvm.Fcmp.Une value
+        (Llvm.const_float (Llvm.type_of value) 0.0)
         "tobool" t.builder
   | ty when Analysis.resolved_is_pointerish ty ->
       Llvm.build_is_not_null value "tobool" t.builder
@@ -1977,9 +2147,11 @@ and emit_eager_binary t (expr : Core.expression) (binary : Core.binary) =
   let result_ty = expr_resolved_type t expr in
   match (binary.value.op, lhs_ty, rhs_ty, result_ty) with
   | ( (Core.Add | Core.Subtract | Core.Multiply | Core.Divide | Core.Modulo),
-      Analysis.ResolvedFloat,
-      Analysis.ResolvedFloat,
-      Analysis.ResolvedFloat ) -> (
+      _,
+      _,
+      (Analysis.ResolvedFloat | Analysis.ResolvedF64) ) -> (
+      let lhs = emit_cast t lhs lhs_ty result_ty in
+      let rhs = emit_cast t rhs rhs_ty result_ty in
       match binary.value.op with
       | Core.Add -> Llvm.build_fadd lhs rhs "fadd" t.builder
       | Core.Subtract -> Llvm.build_fsub lhs rhs "fsub" t.builder
@@ -1989,13 +2161,21 @@ and emit_eager_binary t (expr : Core.expression) (binary : Core.binary) =
       | _ -> assert false)
   | ( ( Core.IsEqual | Core.NotEqual | Core.LessThan | Core.LessThanOrEqual
       | Core.GreaterThan | Core.GreaterThanOrEqual ),
-      Analysis.ResolvedFloat,
-      Analysis.ResolvedFloat,
-      Analysis.ResolvedInt (_, 1) ) ->
+      _,
+      _,
+      Analysis.ResolvedInt (_, 1) )
+    when resolved_is_float lhs_ty || resolved_is_float rhs_ty ->
+      let cmp_ty =
+        if lhs_ty = Analysis.ResolvedF64 || rhs_ty = Analysis.ResolvedF64 then
+          Analysis.ResolvedF64
+        else Analysis.ResolvedFloat
+      in
+      let lhs = emit_cast t lhs lhs_ty cmp_ty in
+      let rhs = emit_cast t rhs rhs_ty cmp_ty in
       let pred =
         match binary.value.op with
         | Core.IsEqual -> Llvm.Fcmp.Oeq
-        | Core.NotEqual -> Llvm.Fcmp.One
+        | Core.NotEqual -> Llvm.Fcmp.Une
         | Core.LessThan -> Llvm.Fcmp.Olt
         | Core.LessThanOrEqual -> Llvm.Fcmp.Ole
         | Core.GreaterThan -> Llvm.Fcmp.Ogt
@@ -2341,47 +2521,51 @@ and emit_collection_call t (_expr : Core.expression) name (call : Core.call) =
 and emit_call t (expr : Core.expression) (call : Core.call) =
   let emit_function_call params ret vararg =
     let target_value = emit_expr t call.value.target in
+    let intrinsic =
+      String.starts_with ~prefix:"llvm." (Llvm.value_name target_value)
+    in
+    let pack ty value =
+      if intrinsic then value else pack_abi_value t ty value
+    in
     let args =
       Array.of_list
         (List.mapi
            (fun index arg ->
              let arg_value = emit_expr t arg in
              let arg_resolved = expr_resolved_type t arg in
-             if
-               vararg
-               && index >= List.length params
-               && Analysis.equal_resolved_type arg_resolved
-                    Analysis.ResolvedFloat
-             then
-               Llvm.build_fpext arg_value (double_type t) "vararg.float"
-                 t.builder
+             if vararg && index >= List.length params then
+               (* C default argument promotions apply only to the variadic
+                  tail, not to declared parameters. All supported targets use
+                  a 32-bit C int, which can represent every i8/u8/i16/u16. *)
+               match arg_resolved with
+               | Analysis.ResolvedFloat ->
+                   Llvm.build_fpext arg_value (double_type t) "vararg.float"
+                     t.builder
+               | Analysis.ResolvedInt (_, bits) when bits < 32 ->
+                   emit_cast t arg_value arg_resolved
+                     (Analysis.ResolvedInt (Haven_token.Token.Signed, 32))
+               | _ -> pack arg_resolved arg_value
              else
                let expected =
                  match List.nth_opt params index with
                  | Some ty -> ty
                  | None -> arg_resolved
                in
-               emit_cast t arg_value arg_resolved expected)
+               pack expected (emit_cast t arg_value arg_resolved expected))
            call.value.params)
     in
-    let fn_ty =
-      if vararg then
-        Llvm.var_arg_function_type
-          (llvm_type_of_resolved t ret)
-          (Array.of_list (List.map (llvm_type_of_resolved t) params))
-      else
-        Llvm.function_type
-          (llvm_type_of_resolved t ret)
-          (Array.of_list (List.map (llvm_type_of_resolved t) params))
-    in
+    let fn_ty = abi_function_type t ~intrinsic params ret vararg in
     let result =
       Llvm.build_call fn_ty target_value args
         (if Analysis.equal_resolved_type ret Analysis.ResolvedVoid then ""
          else "call")
         t.builder
     in
+    if not intrinsic then
+      add_integer_abi_attrs t Llvm.add_call_site_attr result params ret;
     if Analysis.equal_resolved_type ret Analysis.ResolvedVoid then unit_value t
-    else result
+    else if intrinsic then result
+    else unpack_abi_value t ret result
   in
   let emit_expected_enum_constructor (id : Core.identifier) enum_ty enum_name =
     match Analysis.lookup_enum_variant t.type_env call.loc enum_ty id.value with
@@ -2946,7 +3130,7 @@ and emit_unary t (expr : Core.expression) (unary : Core.unary) =
   let inner = emit_expr t unary.value.inner in
   match (unary.value.op, expr_resolved_type t unary.value.inner) with
   | ( Core.Negate,
-      ( Analysis.ResolvedFloat | Analysis.ResolvedVec _
+      ( Analysis.ResolvedFloat | Analysis.ResolvedF64 | Analysis.ResolvedVec _
       | Analysis.ResolvedMatrix _ ) ) ->
       Llvm.build_fneg inner "fneg" t.builder
   | Core.Negate, Analysis.ResolvedInt _ ->
@@ -3162,14 +3346,9 @@ let declare_function_symbol t (fn : Core.function_decl) =
   match resolved with
   | Analysis.ResolvedFunction (params, ret, vararg) ->
       let fn_ty =
-        if vararg then
-          Llvm.var_arg_function_type
-            (llvm_type_of_resolved t ret)
-            (Array.of_list (List.map (llvm_type_of_resolved t) params))
-        else
-          Llvm.function_type
-            (llvm_type_of_resolved t ret)
-            (Array.of_list (List.map (llvm_type_of_resolved t) params))
+        abi_function_type t
+          ~intrinsic:(Option.is_some fn.value.intrinsic)
+          params ret vararg
       in
       let fn_value =
         match fn.value.intrinsic with
@@ -3197,6 +3376,7 @@ let declare_function_symbol t (fn : Core.function_decl) =
                else Llvm.Linkage.Internal)
               fn_value;
             Llvm.set_function_call_conv Llvm.CallConv.c fn_value;
+            add_integer_abi_attrs t Llvm.add_function_attr fn_value params ret;
             (* Advisory only: body shape, not source spelling, controls the hint.
                Declaration-only imports have no body and retain their attributes. *)
             if
@@ -3285,7 +3465,7 @@ let lower_global_initializer t (decl : Core.var_decl) =
             Llvm.set_initializer (zero_constant t resolved_type) storage;
             t.global_inits_rev <- { decl; storage } :: t.global_inits_rev)
       | Some init -> (
-          match constant_of_expr t init with
+          match constant_for_type t resolved_type init with
           | Some constant -> Llvm.set_initializer constant storage
           | None ->
               Llvm.set_global_constant false storage;
@@ -3368,7 +3548,9 @@ let emit_global_ctor t =
               let value = emit_expr t init in
               ignore
                 (Llvm.build_store
-                   (emit_cast t value (expr_resolved_type t init) resolved)
+                   (coerce_store_value t ~loc:init.loc value
+                      (expr_resolved_type t init)
+                      resolved)
                    storage t.builder))
         inits;
       ignore (Llvm.build_br fn_state.return_block t.builder);
@@ -3455,7 +3637,9 @@ let lower_function_body t (fn_decl : Core.function_decl) =
           Hashtbl.replace t.owned_storage
             (owned_key param.value.name.value param.loc)
             slot;
-          let param_value = Llvm.param symbol_fn index in
+          let param_value =
+            unpack_abi_value t resolved (Llvm.param symbol_fn index)
+          in
           ignore (Llvm.build_store param_value slot t.builder);
           add_symbol t param.value.name.value
             (Variable_symbol
@@ -3488,9 +3672,10 @@ let lower_function_body t (fn_decl : Core.function_decl) =
       | Some slot ->
           ignore
             (Llvm.build_ret
-               (Llvm.build_load
-                  (llvm_type_of_resolved t return_resolved_type)
-                  slot "retval" t.builder)
+               (pack_abi_value t return_resolved_type
+                  (Llvm.build_load
+                     (llvm_type_of_resolved t return_resolved_type)
+                     slot "retval" t.builder))
                t.builder)
       | None -> ignore (Llvm.build_ret_void t.builder));
       t.current_function <- None

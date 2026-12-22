@@ -1,0 +1,82 @@
+# C interoperability
+
+The maintained OCaml compiler expands `cimport "header.h";` using Clang's
+JSON AST and target integer widths. It does not link the corresponding C
+library automatically: supply its object files or linker flags when building
+the executable.
+
+## Tested building blocks
+
+- C scalar integers, `float` (32-bit), and `f64` (C `double`, 64-bit), including typedefs.
+  Narrow integers use the target's extension convention on declarations,
+  definitions, and direct/indirect calls: Apple AArch64 and x86 SysV extend
+  at the call boundary; Linux AArch64 leaves extension to the callee.
+- Raw pointers, nested pointers, and pointer-to-pointer output parameters.
+- `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
+  retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
+- C function-pointer typedefs and callbacks with scalar signatures.
+- Variadic calls with default promotions: narrow integers become C `int`,
+  and Haven `float` becomes C `double` in the variadic tail only. Promotion
+  leaves an existing `f64` unchanged. Explicit C `double` parameters and
+  returns use Haven `f64`.
+
+The `ffi` regression suite links generated Haven objects against actual C
+harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
+unsigned variadic values, floating promotion, output parameters, byte buffers,
+callbacks, narrow scalar returns in both directions, double precision,
+unsigned conversion boundaries, and NaN/signed-zero behavior. Run it without
+the slower ownership/native suites:
+
+```sh
+cd src
+dune exec test/test_src_ml.exe -- ffi imports
+```
+
+With no suite arguments, the test executable still runs every suite, as does
+`dune runtest`.
+
+## Representation limits
+
+C `double` maps to `f64`, including callbacks, pointer buffers, and ordinary
+record fields. `long double` remains unsupported because its representation
+varies by target; declarations using it are omitted rather than guessed.
+Use an explicit C wrapper converting to/from `double` when that precision is
+adequate.
+
+Unions, bitfields, flexible-array members, and explicitly packed/aligned
+records cannot be represented as ordinary Haven structs. They remain opaque:
+pointer-taking APIs can be imported, but by-value APIs and field access are
+unavailable. Use C accessor functions or a wrapper instead. The same applies
+to records containing unsupported field types.
+
+Ordinary C records can be used through pointers. On Apple AArch64, the exact
+**Pair32** class also supports by-value parameters and returns: two direct
+32-bit C integer fields, with ordinary 8-byte size and 4-byte alignment.
+Signed and unsigned fields may be mixed. Field typedefs, enum fields, nested
+records, vectors, special alignment/packing, and all other shapes remain
+excluded. Other targets still reject all C aggregate-by-value imports.
+
+This rule is applied consistently to Haven internal/public functions,
+callbacks, lifecycle arguments, and variadic tails, not just direct C calls.
+Rebuild all Haven objects using Pair32 interfaces: their physical ABI changed
+from a raw LLVM struct to a single 64-bit value. See
+[C aggregate ABI lowering](c-aggregate-abi.md) for evidence, tests, and the
+roadmap for broader support. Manually declaring a foreign function
+does not verify that its signature matches the C declaration.
+
+`cimport` is not a complete C binding generator. C++ ABI, arbitrary calling
+conventions, and compiler-specific vector types are not supported. Missing
+names can mean a declaration was deliberately omitted, including dependencies
+of an unsupported type. `HAVEN_CIMPORT_DEBUG=1` prints the generated Haven
+binding source to help diagnose that boundary.
+
+Raw pointers do not transfer ownership. C must not retain a pointer into a
+managed allocation beyond its explicit lease; use the `unsafe with` rules in
+[collections and memory](collections-and-memory.md) when crossing that boundary.
+
+## Try a real C library
+
+[`examples/ffi/double_math.hv`](../examples/ffi/double_math.hv) imports the C
+math and stdio headers, calls `sqrt(double)`, and prints the difference between
+32-bit and 64-bit precision. Build it with `haven examples/ffi/double_math.hv
+-o /tmp/double_math` on macOS; add `--Xl -lm` on Linux.

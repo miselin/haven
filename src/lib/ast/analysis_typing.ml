@@ -394,12 +394,37 @@ module Typing = struct
       | Core.Initializer init ->
           infer_initializer state env ~expected_type expr.loc init
       | Core.As cast ->
-          ignore (infer_value_expression state env cast.value.inner);
+          let target =
+            resolve_core_type state.type_env [] [] cast.loc
+              cast.value.target_type
+          in
+          let rec has_float_literal (expr : Core.expression) =
+            match expr.value with
+            | Core.Literal { value = Core.Float _; _ } -> true
+            | Core.Unary unary -> has_float_literal unary.value.inner
+            | Core.Binary binary ->
+                has_float_literal binary.value.left
+                || has_float_literal binary.value.right
+            | Core.Block block ->
+                Option.fold ~none:false ~some:has_float_literal
+                  block.value.result
+            | Core.Match matching ->
+                List.exists
+                  (fun (arm : Core.match_arm) ->
+                    has_float_literal arm.value.expr)
+                  matching.value.arms
+            | _ -> false
+          in
+          let expected_type =
+            if target = Some ResolvedF64 && has_float_literal cast.value.inner
+            then target
+            else None
+          in
+          ignore
+            (infer_value_expression state env ~expected_type cast.value.inner);
           {
             inferred_type = Some cast.value.target_type;
-            resolved_type =
-              resolve_core_type state.type_env [] [] cast.loc
-                cast.value.target_type;
+            resolved_type = target;
             metavar = metavar_of_type cast.value.target_type;
           }
       | Core.SizeExpr inner ->
@@ -812,10 +837,15 @@ module Typing = struct
               };
           }
       | Core.Float value ->
-          let ty = float_type loc in
+          let resolved =
+            match expected_type with
+            | Some ResolvedF64 -> ResolvedF64
+            | _ -> ResolvedFloat
+          in
+          let ty = core_type_of_resolved_ty loc resolved in
           {
             inferred_type = Some ty;
-            resolved_type = Some ResolvedFloat;
+            resolved_type = Some resolved;
             metavar =
               {
                 classes = [ TypeClassFloat ];
@@ -879,6 +909,14 @@ module Typing = struct
                   expr)
               vec.value.elements
           in
+          if
+            List.exists
+              (fun (ann : expr_annotation) ->
+                ann.resolved_type = Some ResolvedF64)
+              element_anns
+          then
+            add_diagnostic state Error loc
+              "f64 vector elements require an explicit cast to float";
           let has_float =
             List.exists
               (fun (ann : expr_annotation) ->
@@ -1045,7 +1083,15 @@ module Typing = struct
       List.iteri
         (fun index (expr : Core.expression) ->
           let expected = nth_or_none expected_types index in
-          ignore (infer_value_expression state env ~expected_type:expected expr))
+          let ann =
+            infer_value_expression state env ~expected_type:expected expr
+          in
+          if
+            expected = Some ResolvedFloat
+            && ann.resolved_type = Some ResolvedF64
+          then
+            add_diagnostic state Error expr.loc
+              "f64 initializer elements require an explicit cast to float")
         init.value.exprs
     in
     (match expected_type with
@@ -1071,12 +1117,7 @@ module Typing = struct
                 ignore (infer_value_expression state env expr))
               init.value.exprs)
     | Some (ResolvedVec _) ->
-        List.iter
-          (fun (expr : Core.expression) ->
-            ignore
-              (infer_value_expression state env
-                 ~expected_type:(Some ResolvedFloat) expr))
-          init.value.exprs
+        infer_all (List.map (fun _ -> Some ResolvedFloat) init.value.exprs)
     | _ ->
         List.iter
           (fun (expr : Core.expression) ->
@@ -1161,7 +1202,11 @@ module Typing = struct
         let inner_expected =
           match unary.value.op with
           | Core.Complement -> expected_type
-          | Core.Not | Core.Negate -> None
+          | Core.Negate -> (
+              match expected_type with
+              | Some ResolvedF64 -> expected_type
+              | _ -> None)
+          | Core.Not -> None
         in
         let inner_ann =
           infer_value_expression state env ~expected_type:inner_expected
@@ -1222,39 +1267,83 @@ module Typing = struct
       | Some (ResolvedInt _ as expected) -> Some expected
       | _ -> None
     in
+    let arithmetic_float_context =
+      expected_type = Some ResolvedF64
+      && List.mem binary.value.op
+           [ Core.Add; Core.Subtract; Core.Multiply; Core.Divide; Core.Modulo ]
+    in
+    let accepts_float_operands =
+      List.mem binary.value.op
+        [
+          Core.Add;
+          Core.Subtract;
+          Core.Multiply;
+          Core.Divide;
+          Core.Modulo;
+          Core.IsEqual;
+          Core.NotEqual;
+          Core.LessThan;
+          Core.LessThanOrEqual;
+          Core.GreaterThan;
+          Core.GreaterThanOrEqual;
+        ]
+    in
     let left_literal = integer_literal_value binary.value.left in
     let right_literal = integer_literal_value binary.value.right in
     let left_ann, right_ann =
-      match (left_literal, right_literal, expected_integer) with
-      | Some _, Some _, Some expected ->
-          ( infer_value_expression state env ~expected_type:(Some expected)
-              binary.value.left,
-            infer_value_expression state env ~expected_type:(Some expected)
-              binary.value.right )
-      | Some _, Some _, None ->
-          let left_ann = infer_value_expression state env binary.value.left in
-          let right_ann =
-            infer_value_expression state env
-              ~expected_type:left_ann.resolved_type binary.value.right
-          in
-          (left_ann, right_ann)
-      | Some _, None, _ ->
-          let right_ann = infer_value_expression state env binary.value.right in
-          let left_ann =
-            infer_value_expression state env
-              ~expected_type:right_ann.resolved_type binary.value.left
-          in
-          (left_ann, right_ann)
-      | None, Some _, _ ->
-          let left_ann = infer_value_expression state env binary.value.left in
-          let right_ann =
-            infer_value_expression state env
-              ~expected_type:left_ann.resolved_type binary.value.right
-          in
-          (left_ann, right_ann)
-      | None, None, _ ->
-          ( infer_value_expression state env binary.value.left,
-            infer_value_expression state env binary.value.right )
+      if arithmetic_float_context then
+        ( infer_value_expression state env ~expected_type binary.value.left,
+          infer_value_expression state env ~expected_type binary.value.right )
+      else
+        match (left_literal, right_literal, expected_integer) with
+        | Some _, Some _, Some expected ->
+            ( infer_value_expression state env ~expected_type:(Some expected)
+                binary.value.left,
+              infer_value_expression state env ~expected_type:(Some expected)
+                binary.value.right )
+        | Some _, Some _, None ->
+            let left_ann = infer_value_expression state env binary.value.left in
+            let right_ann =
+              infer_value_expression state env
+                ~expected_type:left_ann.resolved_type binary.value.right
+            in
+            (left_ann, right_ann)
+        | Some _, None, _ ->
+            let right_ann =
+              infer_value_expression state env binary.value.right
+            in
+            let left_ann =
+              infer_value_expression state env
+                ~expected_type:right_ann.resolved_type binary.value.left
+            in
+            (left_ann, right_ann)
+        | None, Some _, _ ->
+            let left_ann = infer_value_expression state env binary.value.left in
+            let right_ann =
+              infer_value_expression state env
+                ~expected_type:left_ann.resolved_type binary.value.right
+            in
+            (left_ann, right_ann)
+        | None, None, _ ->
+            ( infer_value_expression state env binary.value.left,
+              infer_value_expression state env binary.value.right )
+    in
+    let left_ann, right_ann =
+      if
+        (not arithmetic_float_context)
+        && accepts_float_operands
+        && (left_ann.resolved_type = Some ResolvedF64
+           || right_ann.resolved_type = Some ResolvedF64)
+      then
+        let contextualize expr (annotation : expr_annotation) =
+          if annotation.resolved_type = Some ResolvedF64 then annotation
+          else
+            infer_value_expression state env ~expected_type:(Some ResolvedF64)
+              expr
+        in
+        ( contextualize binary.value.left left_ann,
+          contextualize binary.value.right right_ann )
+      else (left_ann, right_ann)
     in
     (match (left_ann.resolved_type, right_ann.resolved_type) with
     | ( Some (ResolvedInt (left_signedness, _) as left_resolved),
@@ -1322,9 +1411,12 @@ module Typing = struct
                   metavar = metavar_of_type right_ty;
                 }
             | Some left_ty, Some right_ty, _, _
-              when is_numeric_type left_ty || left_ty.value = Core.FloatType ->
+              when is_numeric_type left_ty
+                   || List.mem left_ty.value [ Core.FloatType; Core.F64Type ] ->
                 let ty =
-                  if is_numeric_type right_ty || right_ty.value = Core.FloatType
+                  if
+                    is_numeric_type right_ty
+                    || List.mem right_ty.value [ Core.FloatType; Core.F64Type ]
                   then wider_numeric_type loc left_ty right_ty
                   else left_ty
                 in
@@ -1395,7 +1487,8 @@ module Typing = struct
               match (acc, next) with
               | Some left, Some right when equal_type left right -> Some left
               | Some left, Some right
-                when is_numeric_type left || left.value = Core.FloatType ->
+                when is_numeric_type left
+                     || List.mem left.value [ Core.FloatType; Core.F64Type ] ->
                   Some (wider_numeric_type loc left right)
               | Some left, Some _ -> Some left
               | Some ty, None | None, Some ty -> Some ty

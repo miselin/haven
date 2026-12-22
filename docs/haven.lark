@@ -188,6 +188,7 @@ builtin_type: NUMERIC_TYPE
             | VEC_TYPE
             | MAT_TYPE
             | "float"
+            | "f64"
             | "void"
             | "str"
             | "cstr"
@@ -212,6 +213,7 @@ NUMERIC_TYPE.1: /(i|u)[1-9][0-9]*/
 VEC_TYPE.1: /fvec[1-9][0-9]*/
 MAT_TYPE.1: /(fmat|mat)[1-9][0-9]*x[1-9][0-9]*/
 FLOAT_TYPE.1: "float"
+F64_TYPE.1: "f64"
 VOID_TYPE.1: "void"
 STR_TYPE.1: "str"
 STRUCT.2: "struct" // ensure struct is lexed greedily

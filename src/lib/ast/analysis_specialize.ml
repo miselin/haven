@@ -78,6 +78,7 @@ module Specialize = struct
     | ResolvedInt (Signed, bits) -> Printf.sprintf "i%d" bits
     | ResolvedInt (Unsigned, bits) -> Printf.sprintf "u%d" bits
     | ResolvedFloat -> "float"
+    | ResolvedF64 -> "f64"
     | ResolvedString -> "str"
     | ResolvedVoid -> "void"
     | ResolvedManaged (kind, inner) ->

@@ -71,6 +71,7 @@ let rec pp_surface_type fmt (ty : Surface.haven_type) =
   | VecHoleType -> fprintf fmt "fvec?"
   | MatrixHoleType -> fprintf fmt "mat?"
   | FloatType -> fprintf fmt "float"
+  | F64Type -> fprintf fmt "f64"
   | VoidType -> fprintf fmt "void"
   | StringType -> fprintf fmt "str"
   | CustomType c -> pp_surface_identifier fmt c.name
@@ -359,6 +360,7 @@ let rec pp_core_type fmt (ty : Core.haven_type) =
   | VecHoleType -> fprintf fmt "fvec?"
   | MatrixHoleType -> fprintf fmt "mat?"
   | FloatType -> fprintf fmt "float"
+  | F64Type -> fprintf fmt "f64"
   | VoidType -> fprintf fmt "void"
   | StringType -> fprintf fmt "str"
   | CustomType c -> pp_core_identifier fmt c.name

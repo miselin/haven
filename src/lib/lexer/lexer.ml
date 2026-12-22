@@ -64,6 +64,7 @@ module Raw = struct
     | Vec_hole_type
     | Mat_hole_type
     | Float_type
+    | F64_type
     | Void_type
     | Str_type
     | Literal of literal
@@ -97,6 +98,7 @@ let mat_type =
 
 let mat_hole_type = [%sedlex.regexp? "mat?"]
 let float_type = [%sedlex.regexp? "float"]
+let f64_type = [%sedlex.regexp? "f64"]
 let void_type = [%sedlex.regexp? "void"]
 let str_type = [%sedlex.regexp? "str"]
 let int_literal = [%sedlex.regexp? Plus digit]
@@ -367,6 +369,7 @@ let rec lex buf acc =
       let text = Sedlexing.Utf8.lexeme buf in
       lex buf (push_token buf (Mat_type (mat_type_of_string text)) acc)
   | float_type -> lex buf (push_token buf Float_type acc)
+  | f64_type -> lex buf (push_token buf F64_type acc)
   | void_type -> lex buf (push_token buf Void_type acc)
   | str_type -> lex buf (push_token buf Str_type acc)
   | hex_literal ->

@@ -75,6 +75,7 @@ and pp_type fmt ty =
   | VecHoleType -> fprintf fmt "fvec?"
   | MatrixHoleType -> fprintf fmt "mat?"
   | FloatType -> fprintf fmt "float"
+  | F64Type -> fprintf fmt "f64"
   | VoidType -> fprintf fmt "void"
   | StringType -> fprintf fmt "str"
   | CustomType c -> fprintf fmt "%a" pp_identifier c.name

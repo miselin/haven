@@ -36,6 +36,7 @@ let keywords =
          ("ret", Grammar.RET);
          ("struct", Grammar.STRUCT);
          ("float", Grammar.FLOAT_TYPE);
+         ("f64", Grammar.F64_TYPE);
          ("str", Grammar.STR_TYPE);
          ("list", Grammar.LIST);
          ("void", Grammar.VOID_TYPE);
@@ -118,6 +119,7 @@ let rec next_token st : Grammar.token * Lexing.position * Lexing.position =
     | Vec_hole_type -> store_token st (Grammar.VEC_HOLE_TYPE, startp, endp)
     | Mat_hole_type -> store_token st (Grammar.MAT_HOLE_TYPE, startp, endp)
     | Float_type -> store_token st (Grammar.FLOAT_TYPE, startp, endp)
+    | F64_type -> store_token st (Grammar.F64_TYPE, startp, endp)
     | Void_type -> store_token st (Grammar.VOID_TYPE, startp, endp)
     | Str_type -> store_token st (Grammar.STR_TYPE, startp, endp)
     | Literal lit ->
@@ -211,6 +213,7 @@ let token_to_string = function
   | Grammar.GC_COLLECT -> "gc_collect"
   | Grammar.VOID_TYPE -> "void"
   | Grammar.FLOAT_TYPE -> "float"
+  | Grammar.F64_TYPE -> "f64"
   | Grammar.STR_TYPE -> "str"
   | Grammar.PUB -> "pub"
   | Grammar.MODULE -> "module"

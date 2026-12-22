@@ -21,12 +21,15 @@ type target_info = {
   long_long_bits : int;
   pointer_bits : int;
   char_unsigned : bool;
+  apple_arm64 : bool;
 }
 
 type c_type =
   | CVoid
   | CInt of Haven_token.Token.signedness * int
   | CFloat
+  | CDouble
+  | CUnsupported of string
   | CString
   | CPointer of c_type
   | CArray of c_type * int
@@ -123,27 +126,6 @@ let ends_with ~suffix text =
 
 let trim = String.trim
 
-let replace_all text needle replacement =
-  let needle_len = String.length needle in
-  if needle_len = 0 then text
-  else
-    let len = String.length text in
-    let buffer = Buffer.create len in
-    let rec loop index =
-      if index >= len then ()
-      else if
-        index + needle_len <= len
-        && String.equal needle (String.sub text index needle_len)
-      then (
-        Buffer.add_string buffer replacement;
-        loop (index + needle_len))
-      else (
-        Buffer.add_char buffer text.[index];
-        loop (index + 1))
-    in
-    loop 0;
-    Buffer.contents buffer
-
 let starts_with_at text ~index ~prefix =
   let prefix_len = String.length prefix in
   index + prefix_len <= String.length text
@@ -186,6 +168,10 @@ let skip_balanced text index =
     in
     loop index 0
 
+let c_identifier_char = function
+  | 'a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '_' -> true
+  | _ -> false
+
 let remove_gnu_attributes text =
   let prefixes = [ "__attribute__"; "__attribute" ] in
   let len = String.length text in
@@ -195,7 +181,12 @@ let remove_gnu_attributes text =
     else
       match
         List.find_opt
-          (fun prefix -> starts_with_at text ~index ~prefix)
+          (fun prefix ->
+            (index = 0 || not (c_identifier_char text.[index - 1]))
+            && starts_with_at text ~index ~prefix
+            &&
+            let after = skip_spaces text (index + String.length prefix) in
+            after < len && text.[after] = '(')
           prefixes
       with
       | Some prefix ->
@@ -241,6 +232,7 @@ let is_haven_keyword =
       "defer";
       "else";
       "enum";
+      "f64";
       "fn";
       "foreign";
       "Function";
@@ -335,6 +327,10 @@ let load_target_info () =
               long_bits = find_int "__SIZEOF_LONG__" * 8;
               long_long_bits = find_int "__SIZEOF_LONG_LONG__" * 8;
               pointer_bits = find_int "__SIZEOF_POINTER__" * 8;
+              apple_arm64 =
+                Option.is_some (get_macro_define "__APPLE__" lines)
+                && (Option.is_some (get_macro_define "__aarch64__" lines)
+                   || Option.is_some (get_macro_define "__arm64__" lines));
               char_unsigned =
                 Option.is_some (get_macro_define "__CHAR_UNSIGNED__" lines);
             }
@@ -453,16 +449,42 @@ let split_call_suffix text =
 
 let remove_qualifiers text =
   let text = remove_gnu_attributes text in
-  let text = replace_all text "__restrict" "" in
-  let text = replace_all text "__const" "" in
-  let text = replace_all text "restrict" "" in
-  let text = replace_all text "volatile" "" in
-  let text = replace_all text "const" "" in
-  let text = replace_all text "_Nonnull" "" in
-  let text = replace_all text "_Nullable" "" in
-  let text = replace_all text "_Noreturn" "" in
-  let text = replace_all text "noreturn" "" in
-  text |> String.split_on_char ' '
+  let qualifiers =
+    [
+      "const";
+      "__const";
+      "__const__";
+      "volatile";
+      "__volatile";
+      "__volatile__";
+      "restrict";
+      "__restrict";
+      "__restrict__";
+      "_Nonnull";
+      "_Nullable";
+      "_Noreturn";
+      "noreturn";
+    ]
+  in
+  let buffer = Buffer.create (String.length text) in
+  let rec token_end index =
+    if index < String.length text && c_identifier_char text.[index] then
+      token_end (index + 1)
+    else index
+  in
+  let rec loop index =
+    if index < String.length text then
+      if c_identifier_char text.[index] then (
+        let finish = token_end index in
+        let token = String.sub text index (finish - index) in
+        if not (List.mem token qualifiers) then Buffer.add_string buffer token;
+        loop finish)
+      else (
+        Buffer.add_char buffer text.[index];
+        loop (index + 1))
+  in
+  loop 0;
+  Buffer.contents buffer |> String.split_on_char ' '
   |> List.filter (fun token -> not (String.equal token ""))
   |> String.concat " "
 
@@ -470,6 +492,26 @@ let has_unsupported_c_syntax text =
   String.contains text '^'
   || contains_substring text "__bsearch_noescape"
   || contains_substring text "noescape"
+  || List.exists (contains_substring text)
+       [
+         "vector_size";
+         "ext_vector_type";
+         "neon_vector_type";
+         "neon_polyvector_type";
+         "swiftcall";
+         "preserve_most";
+         "preserve_all";
+         "preserve_none";
+         "swiftasynccall";
+         "ms_abi";
+         "sysv_abi";
+         "vectorcall";
+         "fastcall";
+         "stdcall";
+         "regcall";
+         "aarch64_vector_pcs";
+         "aarch64_sve_pcs";
+       ]
 
 let rec parse_c_type target_info text =
   let text = text |> remove_qualifiers |> trim in
@@ -500,12 +542,9 @@ let rec parse_c_type target_info text =
         | None ->
             let len = String.length text in
             if text.[len - 1] = '*' then
-              let inner =
-                String.sub text 0 (len - 1) |> trim |> parse_c_type target_info
-              in
-              match inner with
-              | CInt (_, bits) when bits = target_info.char_bits -> CString
-              | _ -> CPointer inner
+              let pointee = String.sub text 0 (len - 1) |> trim in
+              if String.equal pointee "char" then CString
+              else CPointer (parse_c_type target_info pointee)
             else parse_base_type target_info text)
 
 and parse_param_types target_info args_text =
@@ -528,7 +567,9 @@ and parse_base_type target_info text =
   | "void" -> CVoid
   | "_Bool" | "bool" -> CInt (Haven_token.Token.Unsigned, 1)
   | "__builtin_va_list" | "__builtin_ms_va_list" -> CPointer CVoid
-  | "float" | "double" | "long double" -> CFloat
+  | "float" -> CFloat
+  | "double" -> CDouble
+  | "long double" -> CUnsupported text
   | "char" ->
       CInt
         ( (if target_info.char_unsigned then Haven_token.Token.Unsigned
@@ -564,6 +605,8 @@ let rec c_type_to_haven = function
         | Haven_token.Token.Unsigned -> 'u')
         bits
   | CFloat -> "float"
+  | CDouble -> "f64"
+  | CUnsupported name -> failwith ("unsupported C type: " ^ name)
   | CString -> "cstr"
   | CPointer CString -> "cstr[1]*"
   | CPointer inner -> Printf.sprintf "%s*" (c_type_to_haven inner)
@@ -580,15 +623,15 @@ let rec c_type_to_haven = function
   | CNamed name -> name
 
 let rec is_renderable_type = function
-  | CVoid | CInt _ | CFloat | CString | CNamed _ -> true
-  | CPointer (CPointer _) -> false
+  | CVoid | CInt _ | CFloat | CDouble | CString | CNamed _ -> true
+  | CUnsupported _ -> false
   | CPointer inner -> is_renderable_type inner
   | CArray (inner, _) -> is_renderable_type inner
   | CFunction (params, ret, _) ->
       is_renderable_type ret && List.for_all is_renderable_type params
 
 let rec collect_named_types acc = function
-  | CVoid | CInt _ | CFloat | CString -> acc
+  | CVoid | CInt _ | CFloat | CDouble | CString | CUnsupported _ -> acc
   | CPointer inner -> collect_named_types acc inner
   | CArray (inner, _) -> collect_named_types acc inner
   | CFunction (params, ret, _) ->
@@ -617,7 +660,7 @@ let decl_referenced_names = function
   | CConstDecl { ty; _ } -> collect_named_types [] ty
 
 let rec collect_value_named_types acc ?(behind_pointer = false) = function
-  | CVoid | CInt _ | CFloat | CString -> acc
+  | CVoid | CInt _ | CFloat | CDouble | CString | CUnsupported _ -> acc
   | CPointer inner -> collect_value_named_types acc ~behind_pointer:true inner
   | CArray (inner, _) -> collect_value_named_types acc ~behind_pointer inner
   | CFunction (params, ret, _) ->
@@ -701,6 +744,13 @@ let parse_constant_value json =
   in
   loop json
 
+let has_layout_attributes json =
+  List.exists
+    (fun child ->
+      List.mem (node_kind child)
+        [ "PackedAttr"; "AlignedAttr"; "MaxFieldAlignmentAttr" ])
+    (yojson_list "inner" json)
+
 let field_decls target_info fields =
   let rec loop acc = function
     | [] -> Some (List.rev acc)
@@ -709,6 +759,9 @@ let field_decls target_info fields =
         let ty_text = Option.value ~default:"" (qual_type field) in
         if should_skip_exported_name name || not (is_valid_identifier name) then
           None
+        else if yojson_bool "isBitfield" field || has_layout_attributes field
+        then None
+        else if ends_with ~suffix:"[]" ty_text then None
         else if has_unsupported_c_syntax ty_text then None
         else
           try
@@ -730,7 +783,8 @@ let make_struct_decl target_info ~name json qual =
     |> List.filter (fun child -> String.equal (node_kind child) "FieldDecl")
   in
   if fields = [] then Some (CTypeForward name)
-  else if record_is_union json qual then Some (CTypeForward name)
+  else if record_is_union json qual || has_layout_attributes json then
+    Some (CTypeForward name)
   else
     match field_decls target_info fields with
     | Some rendered_fields -> Some (CTypeStruct (name, rendered_fields))
@@ -830,6 +884,7 @@ let decls_of_node target_info node_by_id json =
           with Failure _ -> [])
     | "TypedefDecl" -> (
         if String.equal name "" || not (is_valid_identifier name) then []
+        else if has_layout_attributes json then [ CTypeForward name ]
         else
           match typedef_owned_tag json with
           | Some tag -> (
@@ -886,6 +941,60 @@ let render_source decls =
     |> List.map (fun name -> CTypeForward name)
   in
   String.concat "\n\n" (List.map render_decl (forward_decls @ decls))
+
+(* LLVM aggregate values are not C ABI signatures: e.g. Apple AArch64
+   passes a pair of C ints as one i64, not two i32 arguments. Keep records
+   usable through pointers; admit only the explicitly proven Pair32 class. *)
+let prune_unsupported_function_abis ~allow_pair32 decls =
+  let aliases =
+    List.filter_map
+      (function CTypeAlias (name, ty) -> Some (name, ty) | _ -> None)
+      decls
+  in
+  let records =
+    List.filter_map
+      (function CTypeStruct (name, fields) -> Some (name, fields) | _ -> None)
+      decls
+  in
+  (* Field aliases may hide enum widths, alignment or vector attributes that
+     this importer does not yet model. Only direct C integer fields prove
+     this first aggregate class; record-name aliases remain supported. *)
+  let integer_width = function CInt (_, bits) -> Some bits | _ -> None in
+  let rec abi_value seen = function
+    | CVoid | CInt _ | CFloat | CDouble | CString | CPointer _ -> true
+    | CArray _ | CUnsupported _ -> false
+    | CFunction (params, ret, _) ->
+        abi_value seen ret && List.for_all (abi_value seen) params
+    | CNamed name -> (
+        if List.mem name seen then false
+        else
+          match List.assoc_opt name aliases with
+          | Some ty -> abi_value (name :: seen) ty
+          | None ->
+              allow_pair32
+              && Option.fold ~none:false
+                   ~some:(fun fields ->
+                     C_abi.is_pair32
+                       (List.map (fun (_, ty) -> integer_width ty) fields))
+                   (List.assoc_opt name records))
+  in
+  let rec callbacks_supported = function
+    | CFunction _ as ty -> abi_value [] ty
+    | CPointer ty | CArray (ty, _) -> callbacks_supported ty
+    | CVoid | CInt _ | CFloat | CDouble | CString | CNamed _ | CUnsupported _ ->
+        true
+  in
+  List.filter
+    (function
+      | CFunctionDecl { params; return_type; _ } ->
+          abi_value [] return_type
+          && List.for_all (fun (_, ty) -> abi_value [] ty) params
+      | CTypeAlias (_, ty) | CVarDecl { ty; _ } | CConstDecl { ty; _ } ->
+          callbacks_supported ty
+      | CTypeStruct (_, fields) ->
+          List.for_all (fun (_, ty) -> callbacks_supported ty) fields
+      | CTypeForward _ -> true)
+    decls
 
 let prune_unlowerable_decls decls =
   let rec loop decls =
@@ -979,7 +1088,13 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
               Hashtbl.to_seq_values table
               |> List.of_seq
               |> List.sort (fun (left, _) (right, _) -> Int.compare left right)
-              |> List.map snd |> prune_unlowerable_decls
+              |> List.map snd
+              |> prune_unsupported_function_abis
+                   ~allow_pair32:
+                     (target_info.apple_arm64
+                     && C_abi.supports_pair32
+                          (Llvm_target.Target.default_triple ()))
+              |> prune_unlowerable_decls
             in
             let source = render_source decls in
             if Sys.getenv_opt "HAVEN_CIMPORT_DEBUG" = Some "1" then

@@ -1,0 +1,442 @@
+open Test_support
+module Llvm_ir = Haven.Ast.Llvm_ir
+
+let variadic_source =
+  {|
+pub impure fn check_args(i32 marker, *) -> i32;
+pub impure fn sut() -> i32 {
+  let i8 signed_byte = -117;
+  let u8 unsigned_byte = 251;
+  let i16 signed_short = -31001;
+  let u16 unsigned_short = 65001;
+  let float fraction = 1.25;
+  check_args(7, signed_byte, unsigned_byte, signed_short, unsigned_short,
+             fraction, as<i64>(-123456789))
+}
+|}
+
+let variadic_harness =
+  {|
+#include <stdarg.h>
+#include <stdint.h>
+extern int sut(void);
+int check_args(int marker, ...) {
+  va_list ap;
+  va_start(ap, marker);
+  int result = marker != 7;
+  if (va_arg(ap, int) != -117) result |= 2;
+  if (va_arg(ap, int) != 251) result |= 4;
+  if (va_arg(ap, int) != -31001) result |= 8;
+  if (va_arg(ap, int) != 65001) result |= 16;
+  if (va_arg(ap, double) != 1.25) result |= 32;
+  if (va_arg(ap, int64_t) != -123456789) result |= 64;
+  va_end(ap);
+  return result;
+}
+int main(void) { return sut(); }
+|}
+
+let run_native ?header ~name ~source ~harness () =
+  with_temp_dir ("haven-ffi-" ^ name) (fun temp ->
+      let hv = Filename.concat temp "sut.hv" in
+      let c = Filename.concat temp "harness.c" in
+      let obj = Filename.concat temp "sut.o" in
+      let exe = Filename.concat temp "sut" in
+      Option.iter (write_file (Filename.concat temp "api.h")) header;
+      write_file hv source;
+      write_file c harness;
+      let runtime = Filename.concat temp "memory.c" in
+      write_file runtime Haven.Ast.Memory_runtime.source;
+      List.iter
+        (fun (opt : Test_rc.opt_case) ->
+          Test_rc.compile_case_to_object ~source:hv ~output_path:obj
+            opt.opt_level;
+          Test_rc.require_success
+            (name ^ " link " ^ opt.label)
+            (Test_rc.run_command_capture ~prog:"cc"
+               ~args:
+                 ([ c; obj; runtime; "-o"; exe ]
+                 @
+                 if Haven.Ast.Platform_defaults_common.is_linux_host () then
+                   [ "-no-pie"; "-lm" ]
+                 else []));
+          Test_rc.require_success
+            (name ^ " run " ^ opt.label)
+            (Test_rc.run_command_capture ~prog:exe ~args:[]))
+        Test_rc.opt_cases)
+
+let run_variadic () =
+  let ir = Test_llvm_ir.emit_ir variadic_source in
+  List.iter
+    (fun instruction ->
+      assert_true
+        ("missing C promotion: " ^ instruction)
+        (string_contains ir instruction))
+    [ "sext i8"; "zext i8"; "sext i16"; "zext i16"; "fpext float" ];
+  run_native ~name:"variadic" ~source:variadic_source ~harness:variadic_harness
+    ()
+
+let pointer_header =
+  {|
+typedef int (*Transform)(int);
+int get_value(int **out);
+unsigned char *get_bytes(void);
+int apply(Transform transform, int value);
+typedef struct { unsigned char tag; int value; float fraction; } Sample;
+int check_sample(Sample *sample);
+|}
+
+let pointer_source =
+  {|
+cimport "api.h";
+fn twice(i32 x) -> i32 { x * 2 }
+pub impure fn sut() -> i32 {
+  let mut i32* value = nil;
+  if get_value(ref value) != 0 { ret 1; };
+  if value[0] != 1234 { ret 2; };
+  let u8* bytes = get_bytes();
+  if bytes[0] != 251 { ret 3; };
+  if apply(twice, 21) != 42 { ret 4; };
+  let mut Sample sample = { 251, 42, 1.25 };
+  if check_sample(ref sample) != 0 { ret 5; };
+  if sample.value != 73 { ret 6; };
+  0
+}
+|}
+
+let pointer_harness =
+  {|
+#include "api.h"
+extern int sut(void);
+int get_value(int **out) { static int value = 1234; *out = &value; return 0; }
+unsigned char *get_bytes(void) { static unsigned char value[] = {251, 0}; return value; }
+int apply(Transform transform, int value) { return transform(value); }
+int check_sample(Sample *sample) {
+  if (sample->tag != 251 || sample->value != 42 || sample->fraction != 1.25f) return 1;
+  sample->value = 73;
+  return 0;
+}
+int main(void) { return sut(); }
+|}
+
+let unsupported_layouts () =
+  with_temp_dir "haven-ffi-layout" (fun temp ->
+      write_file
+        (Filename.concat temp "api.h")
+        {|
+typedef struct { unsigned int flag : 1; int value; } Bits;
+typedef struct __attribute__((packed)) { char tag; int value; } Packed;
+typedef struct __attribute__((aligned(32))) { int value; } Aligned;
+typedef struct { int length; char bytes[]; } Flexible;
+typedef struct { double value; } Wide;
+typedef struct { int x; int y; } Point;
+int pair_argument(Point value);
+Point pair_result(void);
+typedef int (*PointCallback)(Point value);
+int pair_callback(PointCallback callback);
+int inspect_point(Point *value);
+int f64(int value);
+Point wrong_swift(Point p) __attribute__((swiftcall));
+typedef struct __attribute__((packed)) { int x; int y; } PackedPair;
+typedef struct __attribute__((aligned(16))) { int x; int y; } AlignedPair;
+typedef struct { float x; float y; } FloatPair;
+typedef struct { int x; float y; } MixedPair;
+typedef struct { long long x; } Single64;
+typedef struct { int x; int y; int z; } Triple32;
+typedef struct { Point nested; } NestedPair;
+PackedPair wrong_packed_pair(PackedPair p);
+AlignedPair wrong_aligned_pair(AlignedPair p);
+FloatPair wrong_float_pair(FloatPair p);
+MixedPair wrong_mixed_pair(MixedPair p);
+Single64 wrong_single64(Single64 p);
+Triple32 wrong_triple32(Triple32 p);
+NestedPair wrong_nested_pair(NestedPair p);
+typedef int PlainAlias;
+typedef struct { PlainAlias x; PlainAlias y; } AliasPair;
+AliasPair wrong_alias_pair(AliasPair p);
+typedef int Aligned32 __attribute__((aligned(8)));
+typedef struct { Aligned32 x; Aligned32 y; } AliasAlignedPair;
+AliasAlignedPair wrong_alias_aligned(AliasAlignedPair p);
+typedef struct { int x; int y; } TypedefAlignedPair __attribute__((aligned(16)));
+TypedefAlignedPair wrong_typedef_aligned(TypedefAlignedPair p);
+typedef enum { __BigValue = 0x100000000ULL } BigEnum;
+typedef struct { BigEnum x; unsigned int y; } EnumPair;
+EnumPair wrong_enum_pair(EnumPair p);
+typedef int Vector32 __attribute__((vector_size(8)));
+typedef struct { Vector32 x; Vector32 y; } VectorAliasPair;
+VectorAliasPair wrong_vector_alias(VectorAliasPair p);
+typedef struct { int x __attribute__((vector_size(4))); int y __attribute__((vector_size(4))); } DirectVectorPair;
+DirectVectorPair wrong_direct_vector(DirectVectorPair p);
+typedef long constint;
+typedef struct { constint x; constint y; } QualifierNamePair;
+QualifierNamePair wrong_qualifier_name(QualifierNamePair p);
+typedef long __attribute__int;
+typedef struct { __attribute__int x; __attribute__int y; } AttributeNamePair;
+AttributeNamePair wrong_attribute_name(AttributeNamePair p);
+double wrong_double(double value);
+long double wrong_long_double(long double value);
+int wrong_bits(Bits value);
+int wrong_packed(Packed value);
+int wrong_aligned(Aligned value);
+int wrong_flexible(Flexible value);
+int wrong_wide(Wide value);
+int inspect_bits(Bits *value);
+int inspect_packed(Packed *value);
+|};
+      let source = Filename.concat temp "sut.hv" in
+      write_file source "cimport \"api.h\";";
+      let pipeline =
+        Analysis.Pipeline.run_cst (Haven.Parser.parse_file source)
+      in
+      assert_no_diagnostics "opaque foreign records typing"
+        pipeline.typing.diagnostics;
+      let names =
+        List.filter_map
+          (fun (decl : Core.top_decl) ->
+            match decl.value with
+            | Core.FDecl fn -> Some fn.value.name.value
+            | _ -> None)
+          pipeline.core.program.value.decls
+      in
+      List.iter
+        (fun name ->
+          assert_true
+            ("unsafe declaration imported: " ^ name)
+            (not (List.mem name names)))
+        [
+          "wrong_packed_pair";
+          "wrong_aligned_pair";
+          "wrong_float_pair";
+          "wrong_mixed_pair";
+          "wrong_single64";
+          "wrong_triple32";
+          "wrong_nested_pair";
+          "wrong_alias_pair";
+          "wrong_alias_aligned";
+          "wrong_typedef_aligned";
+          "wrong_enum_pair";
+          "wrong_vector_alias";
+          "wrong_direct_vector";
+          "f64";
+          "wrong_swift";
+          "wrong_qualifier_name";
+          "wrong_attribute_name";
+          "wrong_long_double";
+          "wrong_bits";
+          "wrong_packed";
+          "wrong_aligned";
+          "wrong_flexible";
+          "wrong_wide";
+        ];
+      List.iter
+        (fun name ->
+          assert_true
+            ("pair32 import guard: " ^ name)
+            (List.mem name names
+            = Haven.Ast.C_abi.supports_pair32
+                (Llvm_target.Target.default_triple ())))
+        [ "pair_argument"; "pair_result"; "pair_callback" ];
+      List.iter
+        (fun name ->
+          assert_true ("opaque pointer API lost: " ^ name) (List.mem name names))
+        [ "inspect_bits"; "inspect_packed"; "inspect_point" ])
+
+let narrow_source =
+  {|
+pub fn narrow_i8(i32 value) -> i8 { as<i8>(value) }
+pub fn narrow_u8(i32 value) -> u8 { as<u8>(value) }
+pub fn narrow_i16(i32 value) -> i16 { as<i16>(value) }
+pub fn narrow_u16(i32 value) -> u16 { as<u16>(value) }
+pub impure fn call_narrow(Function<(i8) -> i8> callback, i8 value) -> i8 { callback(value) }
+pub impure fn echo_i8(i8 value) -> i32;
+pub impure fn echo_u8(u8 value) -> i32;
+pub impure fn sut() -> i32 {
+  let i8 negative = -5;
+  let u8 positive = 251;
+  if echo_i8(negative) != -5 { ret 1; };
+  if echo_u8(positive) != 251 { ret 2; };
+  0
+}
+|}
+
+let narrow_harness =
+  {|
+#include <stdint.h>
+extern int8_t narrow_i8(int value);
+extern uint8_t narrow_u8(int value);
+extern int16_t narrow_i16(int value);
+extern uint16_t narrow_u16(int value);
+extern int8_t call_narrow(int8_t (*callback)(int8_t), int8_t value);
+static int8_t identity(int8_t value) { return value; }
+extern int sut(void);
+int echo_i8(int8_t value) { return value; }
+int echo_u8(uint8_t value) { return value; }
+int main(void) {
+  if (narrow_i8(251) != -5) return 11;
+  if (narrow_u8(511) != 255) return 12;
+  if (narrow_i16(65531) != -5) return 13;
+  if (narrow_u16(131071) != 65535) return 14;
+  if (call_narrow(identity, -5) != -5) return 15;
+  return sut();
+}
+|}
+
+let double_header =
+  {|
+typedef double (*DoubleCallback)(double);
+double check_double(double value);
+double apply_double(DoubleCallback callback, double value);
+int check_double_tail(int marker, ...);
+typedef struct { unsigned char tag; double value; float narrow; } DoubleRecord;
+int mutate_double(DoubleRecord *record);
+|}
+
+let double_source =
+  {|
+cimport "api.h";
+cimport "math.h";
+data f64 precise_constant = 0.123456789012345;
+data f64 unsigned_constant = as<f64>(as<u8>(255));
+data f64 narrowed_constant = as<f64>(as<float>(16777217.0));
+data f64 widened_constant = as<float>(16777217.0);
+data u64 unsigned_upper = as<u64>(as<f64>(9223372036854777856.0));
+data f64[2] constant_values = { as<float>(1.25), 16777217.0 };
+type ConstantRecord = struct { f64 value; i32 marker; };
+data ConstantRecord constant_record = { as<float>(1.25), 7 };
+type SingleDouble = struct { f64 value; };
+data SingleDouble single_constant = { as<float>(1.25) };
+fn make_single() -> float { 2.5 }
+data SingleDouble single_runtime = { make_single() };
+fn twice_double(f64 value) -> f64 { value * 2.0 }
+pub fn haven_double(f64 value) -> f64 { value + precise_constant }
+pub fn double_ne(f64 x, f64 y) -> u1 { x != y }
+pub fn double_eq(f64 x, f64 y) -> u1 { x == y }
+pub fn double_less(f64 x, f64 y) -> u1 { x < y }
+pub fn double_truth(f64 x) -> i32 { if x { 1 } else { 0 } }
+pub fn float_ne(float x, float y) -> u1 { x != y }
+pub fn float_truth(float x) -> i32 { if x { 1 } else { 0 } }
+pub impure fn sut() -> i32 {
+  let f64 precise = 16777217.0;
+  if check_double(precise) != 16777218.0 { ret 1; };
+  if apply_double(twice_double, precise) != 33554434.0 { ret 2; };
+  if check_double_tail(7, precise) != 0 { ret 3; };
+  let mut DoubleRecord record = { 251, precise, 1.25 };
+  if mutate_double(ref record) != 0 { ret 4; };
+  if record.value != 16777219.0 { ret 5; };
+  let float narrowed = as<float>(precise);
+  if as<f64>(narrowed) != 16777216.0 { ret 6; };
+  if precise + as<float>(0.5) != 16777217.5 { ret 7; };
+  if as<i32>(as<f64>(42)) != 42 { ret 8; };
+  if as<f64>(as<u64>(-1)) != 18446744073709551616.0 { ret 9; };
+  if -precise != -16777217.0 { ret 10; };
+  if precise / 2.0 != 8388608.5 { ret 11; };
+  if precise % 2.0 != 1.0 { ret 12; };
+  if unsigned_constant != 255.0 { ret 13; };
+  if narrowed_constant != 16777216.0 { ret 14; };
+  let f64[3] values = { 16777217.0, 1.0, 2.0 };
+  let f64 total = fold each value of values with f64 acc = 0.0 { acc + value };
+  if total != 16777220.0 { ret 15; };
+  let f64 contextual = (16777217.0 + 1.0) - 1.0;
+  if contextual != 16777217.0 { ret 16; };
+  if size<f64> != 8 || size<float> != 4 { ret 17; };
+  let u64 expected_upper = (as<u64>(1) << 63) + 2048;
+  if unsigned_upper != expected_upper { ret 18; };
+  let f64 upper = 9223372036854777856.0;
+  if as<u64>(upper) != expected_upper { ret 19; };
+  if sqrt(4.0) != 2.0 || cos(0.0) != 1.0 { ret 20; };
+  if constant_values[0] != 1.25 || constant_values[1] != 16777217.0 { ret 21; };
+  if constant_record.value != 1.25 { ret 22; };
+  if as<f64>(16777217.0) != 16777217.0 { ret 23; };
+  if as<f64>(1 / 2) != 0.0 { ret 24; };
+  if widened_constant != 16777216.0 { ret 25; };
+  if single_constant.value != 1.25 || single_runtime.value != 2.5 { ret 26; };
+  0
+}
+|}
+
+let double_harness =
+  {|
+#include "api.h"
+#include <stdarg.h>
+#include <math.h>
+extern int sut(void);
+extern double haven_double(double value);
+extern _Bool double_ne(double x, double y);
+extern _Bool double_eq(double x, double y);
+extern _Bool double_less(double x, double y);
+extern int double_truth(double x);
+extern _Bool float_ne(float x, float y);
+extern int float_truth(float x);
+double check_double(double value) { return value == 16777217.0 ? value + 1.0 : 0.0; }
+double apply_double(DoubleCallback callback, double value) { return callback(value); }
+int check_double_tail(int marker, ...) {
+  va_list ap; va_start(ap, marker);
+  double value = va_arg(ap, double);
+  va_end(ap); return marker != 7 || value != 16777217.0;
+}
+int mutate_double(DoubleRecord *record) {
+  if (record->tag != 251 || record->value != 16777217.0 || record->narrow != 1.25f) return 1;
+  record->value += 2.0; return 0;
+}
+int main(void) {
+  if (fabs(haven_double(1.0) - 1.123456789012345) > 1e-15) return 30;
+  if (!double_ne(NAN, NAN) || double_eq(NAN, NAN) || double_less(NAN, 0.0)) return 31;
+  if (!double_truth(NAN) || !double_truth(INFINITY) || double_truth(-0.0)) return 32;
+  if (!double_eq(-0.0, 0.0) || double_ne(-0.0, 0.0)) return 33;
+  if (!float_ne(NAN, NAN) || !float_truth(NAN) || float_truth(-0.0f)) return 34;
+  return sut();
+}
+|}
+
+let run () =
+  let double_ir =
+    Test_llvm_ir.emit_ir
+      {|
+pub fn wide(f64 x, float small) -> f64 { x + as<f64>(small) }
+pub fn narrow(f64 x) -> float { as<float>(x) }
+|}
+  in
+  List.iter
+    (fun needle ->
+      assert_true
+        ("f64 LLVM representation: " ^ needle)
+        (string_contains double_ir needle))
+    [
+      "define double @wide(double";
+      "define float @narrow(double";
+      "fpext float";
+      "fptrunc double";
+      "fadd double";
+    ];
+  run_native ~header:double_header ~name:"double" ~source:double_source
+    ~harness:double_harness ();
+  List.iter
+    (fun (triple, expected) ->
+      assert_true
+        ("narrow integer ABI policy: " ^ triple)
+        (Llvm_ir.c_abi_extends_narrow_integers triple = expected))
+    [
+      ("arm64-apple-macosx26.0.0", true);
+      ("aarch64-unknown-linux-gnu", false);
+      ("x86_64-unknown-linux-gnu", true);
+      ("x86_64-apple-darwin", true);
+    ];
+  (if
+     Llvm_ir.c_abi_extends_narrow_integers
+       (Llvm_target.Target.default_triple ())
+   then
+     let ir = Test_llvm_ir.emit_ir narrow_source in
+     List.iter
+       (fun needle ->
+         assert_true ("narrow ABI IR: " ^ needle) (string_contains ir needle))
+       [
+         "define signext i8 @narrow_i8";
+         "define zeroext i8 @narrow_u8";
+         "declare i32 @echo_i8(i8 signext)";
+         "call i32 @echo_i8(i8 signext";
+       ]);
+  run_native ~name:"narrow" ~source:narrow_source ~harness:narrow_harness ();
+  run_variadic ();
+  run_native ~header:pointer_header ~name:"pointers" ~source:pointer_source
+    ~harness:pointer_harness ();
+  unsupported_layouts ()
