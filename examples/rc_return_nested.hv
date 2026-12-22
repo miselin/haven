@@ -1,0 +1,14 @@
+type Thing = struct {
+    rc i32* owner;
+    i32 tag;
+};
+
+pub impure fn new_owner() -> rc i32* {
+    rc new (as<i32>(5))
+}
+
+pub impure fn main() -> i32 {
+    let mut Thing t = { new_owner(), 0 };
+    let mut b = rc new (t);
+    load b->owner
+}

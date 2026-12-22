@@ -116,9 +116,16 @@ shift_operator ::= '<<' | '>>'
 relational_operator ::= '<' | '<=' | '>' | '>='
 equality_operator ::= '==' | '!='
 
-unary ::= unary_prefix unary
+unary ::= allocation_expr
+       | memory_prefix unary
+       | unary_prefix unary
        | primary postfix_part*
-unary_prefix ::= '!' | '-' | '~' | 'load' | 'unbox' | 'ref' | 'box' | 'fill'
+unary_prefix ::= '!' | '-' | '~' | 'load' | 'ref' | 'fill'
+
+allocation_expr ::= ('gc' | 'rc')? 'new' '!'? type
+                  | ('gc' | 'rc')? 'new' '!'? '(' expr ')'
+                  | ('gc' | 'rc')? 'new' '!'? type '(' args? ')'
+memory_prefix ::= 'free' | 'move' | 'downgrade' | 'upgrade'
 
 postfix_part ::= '(' args? ')'
               | '[' expr ']'
@@ -181,15 +188,17 @@ enum_variant_literal_typed ::= type_arguments '::'
 type_path ::= IDENT '::' type_arguments
 type_arguments ::= '<' type (',' type)* '>'
 
-type ::= type_primary type_suffix*
-type_primary ::= builtin_type
+type ::= ('gc' | 'rc' | 'weak' 'rc') type_primary '*'
+       | type_primary type_suffix*
+type_primary ::= 'list' type_primary
+              | builtin_type
               | type_path
               | type_cell
               | type_function
               | type_vararg_function
               | IDENT
 
-builtin_type ::= NUMERIC_TYPE | VEC_TYPE | MAT_TYPE | 'float' | 'void' | 'str'
+builtin_type ::= NUMERIC_TYPE | VEC_TYPE | MAT_TYPE | 'float' | 'void' | 'str' | 'cstr'
 
 type_cell ::= 'Cell' '<' type '>'
 
@@ -200,7 +209,6 @@ type_function_meta ::= '<' '(' ( function_type_params | '_' ) ')' '->' type '>'
 function_type_params ::= type (',' type)*
 
 type_suffix ::= '*'
-             | '^'
              | array_suffix
 
 array_suffix ::= '[' INT ']'

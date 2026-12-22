@@ -1,4 +1,4 @@
-pub fn printf(str fmt, *) -> i32;
+pub fn printf(cstr fmt, *) -> i32;
 
 pub fn fabs(float x) -> float intrinsic "llvm.fabs" float;
 

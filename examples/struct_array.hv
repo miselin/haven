@@ -1,5 +1,5 @@
 pub impure fn malloc(i32 bytes) -> i8*;
-pub impure fn printf(str fmt, *) -> i32;
+pub impure fn printf(cstr fmt, *) -> i32;
 
 type Thing = struct {
     i8[5] name;

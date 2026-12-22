@@ -1,0 +1,10 @@
+
+pub impure fn main() -> i32 {
+    let mut owner = rc new (5);
+    owner = nil; // frees the memory
+    if owner == nil {
+        0
+    } else {
+        1
+    }
+}

@@ -37,6 +37,7 @@ let keywords =
          ("struct", Grammar.STRUCT);
          ("float", Grammar.FLOAT_TYPE);
          ("str", Grammar.STR_TYPE);
+         ("list", Grammar.LIST);
          ("void", Grammar.VOID_TYPE);
          ("type", Grammar.TYPE);
          ("nil", Grammar.NIL);
@@ -47,8 +48,16 @@ let keywords =
          ("import", Grammar.IMPORT);
          ("cimport", Grammar.CIMPORT);
          ("size", Grammar.SIZE);
-         ("box", Grammar.BOX);
-         ("unbox", Grammar.UNBOX);
+         ("new", Grammar.NEW);
+         ("gc", Grammar.GC);
+         ("rc", Grammar.RC);
+         ("weak", Grammar.WEAK);
+         ("free", Grammar.FREE);
+         ("move", Grammar.MOVE);
+         ("unsafe", Grammar.UNSAFE);
+         ("downgrade", Grammar.DOWNGRADE);
+         ("upgrade", Grammar.UPGRADE);
+         ("gc_collect", Grammar.GC_COLLECT);
          ("intrinsic", Grammar.INTRINSIC);
          ("foreign", Grammar.FOREIGN);
          ("data", Grammar.DATA);
@@ -93,6 +102,14 @@ let rec next_token st : Grammar.token * Lexing.position * Lexing.position =
     | Trivia _ | Newline _ ->
         (* Skip trivia by recursion or a loop *)
         next_token st
+    | Ident (("box" | "unbox") as word) ->
+        failwith
+          (Printf.sprintf
+             "%s:%d:%d: obsolete %s syntax; use rc new, rc T* and load; use \
+              with for scoped raw access"
+             startp.pos_fname startp.pos_lnum
+             (startp.pos_cnum - startp.pos_bol + 1)
+             word)
     | Ident s -> store_token st (keyword_or_ident s, startp, endp)
     | Directive Assert -> store_token st (Grammar.ASSERT_DIRECTIVE, startp, endp)
     | Numeric_type s -> store_token st (Grammar.NUMERIC_TYPE s, startp, endp)
@@ -182,6 +199,16 @@ let token_to_string = function
   | Grammar.VEC_HOLE_TYPE -> "vector specialization type fvec?"
   | Grammar.MAT_HOLE_TYPE -> "matrix specialization type mat?"
   | Grammar.ASSERT_DIRECTIVE -> "@assert"
+  | Grammar.NEW -> "new"
+  | Grammar.GC -> "gc"
+  | Grammar.RC -> "rc"
+  | Grammar.WEAK -> "weak"
+  | Grammar.FREE -> "free"
+  | Grammar.MOVE -> "move"
+  | Grammar.UNSAFE -> "unsafe"
+  | Grammar.DOWNGRADE -> "downgrade"
+  | Grammar.UPGRADE -> "upgrade"
+  | Grammar.GC_COLLECT -> "gc_collect"
   | Grammar.VOID_TYPE -> "void"
   | Grammar.FLOAT_TYPE -> "float"
   | Grammar.STR_TYPE -> "str"
@@ -264,6 +291,14 @@ let rec loop st checkpoint =
       let message =
         Printf.sprintf "parse error while reading %s at %s%s" current location
           previous
+      in
+      let message =
+        match st.last_token with
+        | Some (Grammar.CARET, _, _) ->
+            message
+            ^ "; caret ownership suffix removed; use rc T* (binary XOR remains \
+               ^)"
+        | _ -> message
       in
       failwith message
   | I.Rejected -> failwith "parse rejected"

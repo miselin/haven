@@ -94,16 +94,17 @@ module Purity = struct
   let rec visit_expression state current env (expr : Core.expression) =
     let visit = visit_expression state current in
     match expr.value with
-    | Core.Identifier _ | Core.Literal _ | Core.SizeType _ | Core.BoxType _
-    | Core.Nil | Core.Zero ->
+    | Core.Memory mem ->
+        Option.iter (visit env) mem.value.operand;
+        mark_direct_effect current
+    | Core.Identifier _ | Core.Literal _ | Core.SizeType _ | Core.Nil
+    | Core.Zero ->
         ()
-    | Core.BoxConstruct box -> List.iter (visit env) box.value.args
-    | Core.Fill inner
-    | Core.ToBool inner
-    | Core.SizeExpr inner
-    | Core.BoxExpr inner
-    | Core.Unbox inner
-    | Core.Ref inner ->
+    | Core.ConstructAllocation allocation ->
+        List.iter (visit env) allocation.value.args;
+        mark_direct_effect current
+    | Core.Fill inner | Core.ToBool inner | Core.SizeExpr inner | Core.Ref inner
+      ->
         visit env inner
     | Core.Load inner ->
         visit env inner;
@@ -174,14 +175,14 @@ module Purity = struct
 
   and classify_index state current (index : Core.index) =
     match expr_resolved_type state index.value.target with
-    | Some (ResolvedPointer _ | ResolvedBox _ | ResolvedCell _) ->
+    | Some (ResolvedManaged (_, _) | ResolvedPointer _ | ResolvedCell _) ->
         mark_direct_effect current
     | _ -> ()
 
   and classify_field state current (field : Core.field) =
     if field.value.arrow then
       match expr_resolved_type state field.value.target with
-      | Some (ResolvedPointer _ | ResolvedBox _ | ResolvedCell _) ->
+      | Some (ResolvedManaged (_, _) | ResolvedPointer _ | ResolvedCell _) ->
           mark_direct_effect current
       | _ -> ()
 

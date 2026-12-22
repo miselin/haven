@@ -10,10 +10,10 @@ pub data float fl = 3.1415;
 pub data fvec3 yay = Vec<1.0, 2.0, 3.0>;
 pub data fvec3 yay2 = Vec<2.0, 4.0, 5.0>;
 
-pub data str msg = "Hello, world!";
+pub data cstr msg = "Hello, world!";
 pub data i8 chartest = 'a';
 
-pub fn printf(str format, *) -> i64;
+pub fn printf(cstr format, *) -> i64;
 
 pub fn vadd(fvec3 a, fvec3 b) -> fvec3 {
     a + b

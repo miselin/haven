@@ -2,6 +2,9 @@
 
 [Programmer Reference](docs/language.md)
 
+[Collection decisions and open memory questions](docs/collections-and-memory.md)
+(design note; proposed features are not yet implemented).
+
 ## Why Haven?
 
 Haven is primarily designed to support 2D/3D graphics programming with ever-increasing linear algebra capability baked in.
@@ -110,7 +113,7 @@ pub impure fn main() -> i32 {
 
     let mut point = Vec<0.0, 0.0>;
 
-    let mut points = box Image;
+    let mut points = rc new Image;
 
     iter 0:100000000 i {
         let choice = cdf_random(cdf);

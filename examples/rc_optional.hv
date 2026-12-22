@@ -1,0 +1,21 @@
+cimport "stdio.h";
+
+// Managed enum payloads await an ownership-aware enum ABI.
+// A nullable RC field provides the same optional-owner example today.
+type Optional = struct { i32 present; rc i32* inner; };
+
+impure fn print(Optional value) -> void {
+    if value.inner == nil {
+        printf("no value\n");
+    } else {
+        printf("wrapped: %d\n", load value.inner);
+    };
+}
+
+pub impure fn main() -> i32 {
+    let Optional value = { 1, rc new (as<i32>(5)) };
+    print(value);
+    let Optional empty = { 0, nil };
+    print(empty);
+    0
+}

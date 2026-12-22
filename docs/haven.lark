@@ -101,9 +101,8 @@ expr_stmt: expr
 
 ?unary: ("!" | "-" | "~") unary
       | "load" unary
-      | "unbox" unary
       | "ref" unary
-      | "box" unary
+      | ("free" | "move" | "downgrade" | "upgrade") unary
       | primary postfix_part*
 
 postfix_part: "(" args? ")"
@@ -122,8 +121,13 @@ args: expr ("," expr)*
         | match_expr
         | as
         | size
+        | allocation_expr
+        | "gc_collect" "(" ")"
         | "nil"
         | IDENT
+
+allocation_expr: ("gc" | "rc")? "new" "!"? type ("(" args? ")")?
+               | ("gc" | "rc")? "new" "!"? "(" expr ")"
 
 as: "as" "<" type ">" "(" expr ")"
 
@@ -170,8 +174,10 @@ enum_variant_literal_typed: type_arguments "::"
 type_path: IDENT "::" type_arguments
 type_arguments: "<" type ("," type)* ">"
 
-?type: type_primary type_suffix*
-?type_primary: builtin_type
+?type: ("gc" | "rc" | "weak" "rc") type_primary "*"
+     | type_primary type_suffix*
+?type_primary: "list" type_primary
+             | builtin_type
              | type_path
              | type_cell
              | type_function
@@ -184,6 +190,7 @@ builtin_type: NUMERIC_TYPE
             | "float"
             | "void"
             | "str"
+            | "cstr"
 
 type_cell: "Cell" "<" type ">"
 
@@ -196,7 +203,6 @@ type_function_meta: "<" "(" (function_type_params | "_") ")" "->" type ">"
 function_type_params: type ("," type)*
 
 type_suffix: "*"
-           | "^"
            | array_suffix
 
 array_suffix: "[" INT "]"

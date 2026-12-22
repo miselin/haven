@@ -1,63 +1,57 @@
 open Test_support
 
 let run () =
-  (* WITH is a new follower of the existing BOX identifier value/type boundary.
-     Keep the canonical value parse; lowering resolves registered type names. *)
-  let box_boundary_source name prefix =
-    prefix
-    ^ "fn boundary(fvec2 vector) -> float = fold each value of unbox box "
-    ^ name ^ " with acc = 0.0 { acc + value };"
-  in
-  let check_box_boundary label source name =
-    let parsed = Haven.Parser.parse_string source in
-    let fn =
-      List.find_map
-        (fun (decl : Haven_cst.Cst.top_decl) ->
-          match decl.value with
-          | Haven_cst.Cst.FDecl fn when fn.value.name.value = "boundary" ->
-              Some fn
-          | _ -> None)
-        parsed.program.value.decls
-      |> Option.get
-    in
-    (match (Option.get fn.value.definition).value.items with
-    | [
-     {
-       value =
-         Haven_cst.Cst.BlockExpression { value = Haven_cst.Cst.Fold fold; _ };
-       _;
-     };
-    ] -> (
-        match fold.value.source.value with
-        | Haven_cst.Cst.Unbox
-            {
-              value =
-                Haven_cst.Cst.BoxExpr { value = Haven_cst.Cst.Identifier id; _ };
-              _;
-            } ->
-            assert_true
-              (label ^ " uses the canonical value parse before WITH")
-              (id.value = name)
-        | _ -> failwith (label ^ " unexpected boxing parse"))
-    | _ -> failwith "expected fold expression body");
-    let format text =
-      Format.asprintf "%a" Haven_cst.Emit.emit_program
-        (Haven.Parser.parse_string text)
-    in
-    let formatted = format source in
-    assert_true
-      (label ^ " round-trip preserves box source boundary")
-      (string_contains formatted ("unbox box " ^ name ^ " with acc"));
-    assert_true
-      (label ^ " formatting is idempotent")
-      (format formatted = formatted)
-  in
-  check_box_boundary "boxed variable fold source"
-    (box_boundary_source "vector" "")
-    "vector";
-  check_box_boundary "boxed named type fold source"
-    (box_boundary_source "Vector" "type Vector = fvec2;\n")
-    "Vector";
+  List.iter
+    (fun allocation ->
+      let source =
+        "type Vector = fvec2; pub impure fn boundary(fvec2 vector) -> float { \
+         let holder = " ^ allocation
+        ^ "; fold each value of load holder with acc = 0.0 { acc + value } }"
+      in
+      assert_parse_ok "qualified allocation before fold WITH" source;
+      let format text =
+        Format.asprintf "%a" Haven_cst.Emit.emit_program
+          (Haven.Parser.parse_string text)
+      in
+      let formatted = format source in
+      assert_true "qualified allocation format is idempotent"
+        (format formatted = formatted);
+      assert_true "fold raw source boundary survives formatting"
+        (string_contains formatted "load holder with acc"))
+    [ "rc new (vector)"; "rc new Vector"; "rc new fvec2" ];
+  List.iter
+    (fun allocation ->
+      let source =
+        "type T = struct {i32 n;}; pub impure fn sut() -> i32 { let p = "
+        ^ allocation ^ "; 0 }"
+      in
+      assert_parse_ok "explicit allocation failure policy" source;
+      let format source =
+        Format.asprintf "%a" Haven_cst.Emit.emit_program
+          (Haven.Parser.parse_string source)
+      in
+      let formatted = format source in
+      assert_true "new! survives formatting" (string_contains formatted "new!");
+      assert_true "new! format roundtrip" (format formatted = formatted))
+    [
+      "new! i32";
+      "gc new! i32[3]";
+      "rc new! T(7)";
+      "new! (as<i32>(3))";
+      "gc new! (as<i32>(3))";
+      "rc new! (as<i32>(3))";
+    ];
+  assert_parse_error_contains "retired box expression" "obsolete box syntax"
+    "fn f() -> i32 { let p = box 5; 0 }";
+  assert_parse_error_contains "retired unbox expression" "obsolete unbox syntax"
+    "fn f(i32* p) -> i32 { unbox p }";
+  assert_parse_error_contains "retired caret ownership type"
+    "caret ownership suffix removed" "fn f(i32^ p) -> i32 {0}";
+  assert_parse_ok "binary XOR survives box removal"
+    "fn f(i32 a, i32 b) -> i32 { a ^ b }";
+  assert_parse_ok "typed RC constructor"
+    "type T = struct {i32 n;}; pub impure fn f() -> i32 { let p = rc new T(7); \
+     0 }";
   assert_parse_ok "fold vector, nested matrix, typed array and empty source"
     {|fn sums(fvec? v) -> float = fold each value of v with acc = 0.0 { acc + value };
     fn total(mat? m) -> float = fold each row of m with acc = 0.0 {

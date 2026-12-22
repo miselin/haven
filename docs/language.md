@@ -17,8 +17,205 @@ In Haven, mutability is opt-in, not opt-out. Variables that you expect to modify
 ### Default Pure
 
 All functions are assumed pure unless explicitly annotated as `impure`. In practice, purity tracks observable side
-effects such as impure calls and mutating or loading through references, cells, or boxes. Pure functions may still
+effects such as impure calls and mutating or loading through references or cells. Pure functions may still
 perform ordinary local computation and local reassignment.
+
+### Explicit allocation and managed pointers
+
+The maintained compiler implements three explicit allocation forms. There is no
+implicit allocator selection, `with new` form, arena allocator or new collection
+runtime.
+
+| Form | Result and lifetime |
+| --- | --- |
+| `new T` | Raw `T*`; zero-initialized storage, released explicitly with `free obj`. |
+| `gc new T` | `gc T*`; tracing GC keeps active handles and reachable same-heap fields alive. |
+| `rc new T` | `rc T*`; atomic strong ownership, recursively released after the last strong handle. |
+| `new T[24]` | Raw `T*` to 24 contiguous zero-initialized elements. GC/RC prefixes also work; the allocation records element count and layout. |
+| `new! T`, `gc new! T`, `rc new! T` | Same allocation/lifetime, but allocation failure prints a fixed diagnostic and aborts. |
+| `downgrade owner` | `weak rc T*`; holds the RC control block without keeping the payload alive. |
+| `upgrade weak` | A new strong `rc T*`, or `nil` if its payload has already died. |
+
+`new` allocation failure returns `nil`; `new!` aborts on failure. The `!`
+policy is independent of raw/GC/RC lifetime and also applies to array, value and
+supported constructor forms: `gc new! i32[24]`, `rc new! (value)`,
+`rc new! T(args)`. Initializers/arguments are evaluated first; acquired ownership
+and partial allocator bookkeeping are cleaned up on failure before abort.
+The fixed diagnostic path uses `write(2)` and `abort()`, without allocation or
+language unwinding. User defers are not guaranteed to run on abort. Counts are
+positive compile-time constants; target-aware lowering rejects byte-size
+ overflow instead of truncating it. Allocated arrays have no automatic bounds
+checks or language-visible length. Inline `T[N]` arrays remain value types.
+Manual allocations use a runtime helper around C `calloc`, and C `free`; their types must not contain managed
+fields or user lifecycle methods. Over-aligned manual allocation
+above 16 bytes is currently rejected. Managed allocation supports target
+alignment. Typed allocation accepts concrete scalars, vectors/matrices, structs,
+function values and fixed arrays. Function payloads and function-valued fields
+store a pointer-sized code address, with no captured environment or owned closure.
+`rc new (callback)` preserves the former boxed-function behavior; `load owner`
+copies the callable value, which can be called indirectly. Typed default
+allocation gives function slots `nil`; assign a valid function before calling.
+RC additionally supports lifecycle methods: `rc new T` recursively
+initializes inline members and calls a zero-argument constructor; `rc new T(args)`
+initializes members and calls the root constructor with those arguments.
+`new (value)`, `gc new (value)` and `rc new (value)` allocate copied payloads
+without calling constructors, subject to their heap's layout restrictions.
+An expected qualified pointer type supplies context for literals. Copies retain contained
+managed handles. Arguments and initializers are evaluated before allocation;
+allocation failure releases their acquired ownership without running the new
+allocation's constructor hooks. Releasing an acquired RC value may run its
+destructor before the final failure policy is applied.
+GC and manual lifecycle methods remain rejected.
+
+```haven
+pub impure fn manual() -> i32 {
+    let mut samples = new i32[24];
+    if samples == nil { ret 1; };
+    defer free samples;
+    samples[23] = 7;
+    samples[23] - 7
+}
+```
+
+GC values are opaque, stable control-block handles, not payload pointers.
+Copies, heap edges, equality and `move` preserve this identity across payload
+relocation. Dereferences resolve the current payload through a scoped pin; casts
+cannot expose a GC handle as a raw pointer or integer address. RC strong values
+remain nonmoving payload pointers; weak RC values refer to control blocks.
+
+A managed handle copy, ordinary argument and return keeps its referent alive.
+RC uses an atomic strong-count increment; GC registers an external root. Structs
+and inline arrays containing managed handles propagate that ownership when
+copied, returned and destroyed. Same-heap object fields carry ownership: RC
+fields own strong or weak handles; GC fields are traced edges rather than roots.
+Overwriting a field releases the old ownership after evaluating and retaining
+its replacement. Zero initialization gives every not-yet-filled managed field a
+`nil` handle, so exiting a partially populated graph cleans up the initialized
+RC fields safely. GC reclaims abandoned partial graphs during collection.
+
+`move handle` transfers one existing ownership share, stores `nil` into the
+source's cleanup slot and adds no RC retain. It does not establish uniqueness.
+The source cannot be read until reassigned, including after a conditional move;
+Boolean/default match joins and loop back-edges are checked. Statically named
+managed fields and constant-index handle elements may be moved. Moving a GC
+heap field registers the outgoing handle as a root. Dynamic-index moves,
+managed-binding shadowing and managed enum payloads are currently rejected.
+Bind owned block/aggregate results and temporaries before borrowing from them.
+
+```haven
+type Node = struct { i32 value; rc Node* child; weak rc Node* parent; };
+impure fn take(rc Node* value) -> rc Node* { value }
+
+pub impure fn transfer() -> i32 {
+    let mut p = rc new Node;
+    if p == nil { ret 1; };
+    let alias = p;
+    let q = take(move p);
+    // p->value;             // rejected: use after move
+    p = rc new Node;         // restores p's cleanup slot
+    if p == nil { ret 1; };
+    0
+}
+```
+
+### Scoped raw leases and FFI
+
+`with a as a_raw, b as b_raw { ... };` retains each strong handle in a hidden
+scoped owner and supplies raw payload pointers. Cleanup runs in reverse
+acquisition order on normal exit, `ret`, `break` and `continue`. Each GC lease
+pins its allocation against relocation for the complete dynamic extent, including
+nested/transitive synchronous calls. Nested leases count independently. The raw
+pointer is invalid after lease exit even if its address happens to stay unchanged.
+The hidden owner survives source rebind/removal or move during the lease. A `nil` source gives a `nil` raw
+pointer; leasing does not make dereferencing `nil` valid.
+
+Derived raw aliases and interior addresses may be bound inside the lease.
+Obvious returns, block-result escapes, longer-lived stores, ownership-erasing
+casts and manual frees are rejected, including inside `unsafe with`. Managed
+handles copied from fields retain their independent lifetime.
+
+```haven
+pub impure fn edit(rc Node* p) -> i32 {
+    if p == nil { ret 1; };
+    with p as raw { raw->value = 7; };
+    p->value - 7
+}
+```
+
+Passing a lease-derived pointer to any function, including native Haven helpers,
+requires `unsafe with`. Nonescape call summaries remain deferred. This is a
+proof boundary: the callee must finish using the pointer before the call returns,
+never save it, and never write managed fields without the required ownership
+operations. The checker cannot establish arbitrary C retention, pointer
+encodings or hidden callbacks. Raw return values from such calls conservatively
+inherit the lease. `unsafe` grants no longer lifetime or permission to free it.
+There is no general `unsafe` block or context-manager protocol.
+
+```haven
+pub impure fn consume(void* data) -> void; // external C: borrowed for this call
+pub impure fn send(rc Node* p) -> void {
+    unsafe with p as raw { consume(as<void*>(raw)); };
+}
+```
+
+Ordinary raw pointers retain C's lifetime and aliasing responsibilities; this is
+not a comprehensive memory-safety system. Native Haven qualified-pointer
+functions use Haven's ownership ABI. Foreign managed signatures and managed
+globals are rejected. Mixed GC/RC fields, managed fields in manual
+objects, and cross-heap ownership cycles need explicit bridge rules and are not
+supported. GC and RC objects may contain unmanaged raw fields, whose resources
+remain the programmer's responsibility.
+
+### Runtime behavior and limits
+
+GC's value/access contract supports movable payloads behind stable handles.
+The production collector remains single-mutator, stop-the-world, nonmoving
+mark-and-sweep. A `HAVEN_MEMORY_TESTING` relocation hook physically moves every
+unpinned payload, preserving handles and traced edges; it leaves pinned payloads
+and failed relocations intact. Runtime tests exercise movement and collection
+inside/outside leases and RHS evaluation. This is relocation evidence, not a
+production compacting collector or a concurrency guarantee.
+Active local/parameter/returned handles use explicit root counts; generated typed
+visitors follow GC fields and allocation-array elements. Clearing a root never
+frees an object by counting its incoming edges. Thus unreachable GC cycles are
+collected. `gc_collect()` requests synchronous collection. Allocation collects
+before the next payload would exceed the threshold; initially 1 MiB, reset after
+collection to twice the live payload bytes plus 1 MiB. A failed managed payload
+allocation also retries after GC for the GC heap; RC retries without collection.
+Failed control-block allocation returns immediately. All final allocation failures
+follow the expression's `new`/`new!` policy. Reachable storage is never reclaimed just to
+meet this threshold. Heap headers and allocator overhead are not part of it.
+There are no pause-time or real-time guarantees, concurrent collection,
+production moving collection, GC weak references or user finalizers. GC state may only be used on the
+single mutator thread. Root release alone need not trigger collection.
+
+RC has atomic strong/weak counts and an implicit weak count while the payload
+lives. Last strong release runs outer then inline-member destructor hooks, drops
+managed fields and frees payload storage; the
+control block survives until the last weak release. Upgrade uses an atomic
+compare-and-exchange and never resurrects a zero-strong object. Strong RC cycles
+remain live; use a weak back-link or explicitly break them. Ownership atomics do
+not synchronize mutable payloads. Haven has no thread-spawn API; calls through
+unsafe C must obey these thread and lifetime restrictions. Deep RC destruction
+chains use the C stack. Root/edge classification for GC field stores currently
+scans allocation ranges, so it is not a constant-time operation.
+
+Managed helpers are emitted only when used. Binary compilation automatically
+links the bundled C11 runtime. Object/IR consumers can obtain the same source:
+
+```sh
+haven --emit-memory-runtime -o /tmp/haven-memory.c
+haven -c examples/memory/contracts.hv -o /tmp/contracts.o
+cc -std=c11 /tmp/contracts.o /tmp/haven-memory.c -o /tmp/contracts
+```
+
+Explicit allocation, move, lease, weak-handle and collection operations are
+effects and require `impure`; ordinary implicit ABI retains are separate. This is
+separate from the explicit FFI proof boundary. `defer` uses lexical reverse-order
+cleanup, runs on supported exits and resolves captured bindings in their
+original scopes. Deferred managed uses are checked against later moves.
+See `examples/memory/contracts.hv` and `src/test/test_memory.ml` for executable
+positive and rejected cases.
 
 ## Identifiers
 
@@ -133,7 +330,102 @@ Inside specialized matrix functions:
 
 ### Strings
 
-The current `str` representation is a pointer to bytes, equivalent to a C `const char *` in imported interfaces. String literals are emitted with a trailing NUL in static module storage. A copied `str` copies that pointer, not the bytes; the type carries no length, capacity, encoding validation or ownership metadata. It is not a growable native string. A pointer supplied from elsewhere must satisfy the receiving C function’s storage and terminator requirements.
+`str` is immutable, length-bearing UTF-32 text containing valid Unicode scalar
+values. `length(s)` counts scalars; `s[i]` reads a `u32` scalar in O(1). Scalars
+are not grapheme clusters. Embedded U+0000 is valid in `str`. The default string
+literal type is `str`; its descriptor and UTF-32 data have static module lifetime.
+Copying this immutable static value does not allocate.
+
+`cstr` is immutable NUL-terminated bytes, with no encoding promise. An expected
+`cstr` type selects a byte literal; embedded NUL is rejected in such literals.
+`length(bytes)` scans to the terminator; indexing reads a `u8` byte. Nil length
+is zero. Nil/out-of-bounds indexing aborts with a fixed diagnostic. Imported C
+`char*` string types and manual C signatures use `cstr`, including `printf`'s
+format and `%s` arguments. `str` is not ABI-compatible with a C string. Foreign signatures and varargs
+cannot expose opaque owners; use scoped `cstr` bytes for text.
+C `char**` imports as `cstr[1]*`: a pointer to one-element string arrays,
+so `argv[i][0]` selects the ith C string without conflating it with a
+dynamic `cstr*` owner. The ABI remains a pointer to contiguous C-string pointers.
+
+```haven
+let greeting = "A😀é";             // str: three scalars
+let cstr bytes = "Hello";          // static C bytes
+let owned = gc new! str(greeting); // gc str*: independent owned copy
+let encoded = rc_str_to_utf8(owned); // rc cstr*, nil on failure
+unsafe with encoded as c_bytes { puts(c_bytes); };
+```
+
+Dynamic text is carried by explicit `str*`, `rc str*`, `gc str*` and corresponding
+`cstr*` owners. `new str` / `rc new str` / `gc new str` create owned empty text;
+`new str(source)` and `new cstr(source)` copy same-type text. `new!` aborts on
+failure after cleaning partially constructed storage. Header and backing use
+the selected personality. Owner copies share immutable identity, while
+constructing from an owner makes independent storage. Raw owners require
+`defer free owner`; RC releases at the last strong owner; GC traces backing.
+
+`str_from_utf8`, `rc_str_from_utf8`, `gc_str_from_utf8` decode C bytes into the
+selected owned `str`. `str_to_utf8`, `rc_str_to_utf8`, `gc_str_to_utf8` encode
+native text into the selected owned `cstr`. All return `nil` on allocation or
+conversion failure; append `_or_abort` for a fixed diagnostic and abort. UTF-8
+decoding rejects malformed, overlong, surrogate and out-of-range sequences;
+encoding rejects embedded U+0000. Encoding conversion is always explicit.
+
+`with owner as view` provides scoped immutable text. GC text leases pin both
+header and backing; RC leases retain the owner. Foreign calls require
+`unsafe with`. The compiler rejects obvious view escapes, storing a view in a
+list, detached `load` values, mutable indexing and layout/array-pointer casts.
+Manual owners must remain live during a view. General borrowed-call summaries
+and raw-pointer lifetime proofs remain deferred. `==` currently compares text
+identity; content equality and hashing are not provided by this prototype.
+
+### Explicit growable lists
+
+`new list T`, `rc new list T` and `gc new list T` construct an empty opaque
+contiguous list. There is no bare allocating list value or implicit heap choice.
+The owner type is `list::<T>*`, `rc list::<T>*` or `gc list::<T>*`. For complex
+or managed elements use the explicit generic spelling, e.g.
+`rc new list::<rc Node*>`. Header and backing have the same personality and no
+inline small-buffer optimization.
+
+```haven
+let values = rc new! list i32;
+let alias = values;               // shared mutable identity
+if !append(alias, 7) { ret 1; };
+let copy = gc new! list i32(values); // independent shallow copy, explicit heap
+set(alias, 0, 9);                 // values[0] is now 9; copy[0] remains 7
+```
+
+- `length(list)` returns `u64`; nil has length zero.
+- `append(list, value)` and `reserve(list, capacity)` return `u1` success. Failed
+  growth preserves the owner, capacity, length and contents. Overflow fails.
+- `set(list, index, value)` returns false for nil/out-of-bounds and preserves
+  contents. It retains the new value before dropping the replaced RC value.
+- `list[index]` returns a value and aborts on nil/out-of-bounds.
+- `get_or(list, index, fallback)` returns an owned element value or fallback.
+  Arguments, including the fallback, are evaluated eagerly.
+- `rc new list T(source)` (or raw/GC/new!) clones backing and shallow-copies
+  elements; selecting another personality is valid only for compatible element
+  types. Nil clone sources fail. A clone does not duplicate pointee objects.
+- Owner copies share identity; `move` transfers an owner share and invalidates
+  that local path. It does not prove uniqueness. Raw aliases require manual
+  lifetime discipline and exactly one eventual `free`.
+
+Same-heap GC elements are tracing edges; RC elements retain strong/weak handles.
+Growth transfers occupied slots without duplicating ownership; total RC/manual
+list destruction drops supported elements and frees backing/header once. GC
+collects the entire unrooted graph. Raw lists cannot contain managed elements;
+RC and GC element heaps cannot mix. Existing RC pointee constructors/destructors
+remain supported; inline elements with lifecycle hooks are rejected. General
+user-defined destructors/finalizers are a separate feature.
+
+List storage is opaque. Whole-header loads/stores, element addresses, raw buffer
+leases/casts, indexed assignment and pointer arithmetic are rejected. Reads pin
+both relevant managed allocations through value acquisition; tests relocate
+headers and buffers independently, including during an index expression.
+Removal, list iteration/map/fold, maps, arena personalities and escape analysis
+are outside this prototype. Existing fixed arrays and aggregate operations retain
+their value semantics and need no heap runtime. Static text construction also
+needs no heap runtime; runtime value/access helpers link only when used.
 
 ### Type Aliasing
 
@@ -228,7 +520,7 @@ fn thing() -> Result::<i32> {
 
 ### Arrays
 
-`T[N]` is a fixed-size inline aggregate containing exactly `N` elements of `T`. The count is part of the type, not a runtime length or capacity descriptor. Whole-array assignment, parameter passing and return copy the aggregate value. Pointer or box elements keep their ordinary shallow value and ownership semantics; copying an array does not copy pointed-to storage.
+`T[N]` is a fixed-size inline aggregate containing exactly `N` elements of `T`. The count is part of the type, not a runtime length or capacity descriptor. Whole-array assignment, parameter passing and return copy the aggregate value. Pointer or managed-handle elements keep their ordinary shallow value and ownership semantics; copying an array does not copy pointed-to storage.
 
 ```haven
 fn pair() -> i32[2] = { 10, 20 };
@@ -272,70 +564,48 @@ the complete aggregate type. For example, `let value = zero;` is invalid.
 provide every required element or field. Scalar and enum targets are rejected;
 use an ordinary numeric literal or `nil` when initializing those values.
 
-### Boxed Types
+### Migrating former boxes
 
-> [!CAUTION]
-> Boxed types are very much under construction. Their definition may yet change, and they tend to
-> have rough edges that lead to bugs at runtime in their current form.
+The maintained compiler has replaced the old box ownership model with explicit
+RC pointers. Obsolete allocation/read keywords and caret type suffixes are
+rejected. Binary `^` remains bitwise XOR.
 
-Boxing wraps a value in a heap-allocated structure. The underlying value
-can be retrieved with the `unbox` keyword.
+| Former spelling | Replacement |
+| --- | --- |
+| `T^` | `rc T*` |
+| `box value` | `rc new (value)` |
+| `box T` / `box T(args)` | `rc new T` / `rc new T(args)` |
+| `unbox owner` used as a copied value | `load owner` |
+| An implicitly borrowed unbox/Cell reference | `with owner as raw { ... };` |
 
-```
-fn example() -> i32 {
-    let mut val = box 5; // i4^
-    let result = unbox val; // i4
-    val = nil; // box is freed
-    result
-}
-```
+RC copies share ownership rather than copying payload storage; `rc new (load owner)`
+explicitly allocates a copied payload. Allocation, loads and pointer mutations
+require `impure`. The scoped raw form replaces context-sensitive implicit unboxing;
+passing its pointer to a helper requires `unsafe with` and a synchronous borrowing
+contract. `owner := value` and `owner->field` retain ordinary pointer access rules.
 
-`box` also supports type-directed construction:
-
-```
-type Buffer = struct {
-    i32 len;
-    i32 cap;
-};
-
+```haven
+type Buffer = struct { i32 len; i32 cap; };
 extend Buffer with {
-    construct(i32 cap) {
-        self->len = 0;
-        self->cap = cap;
-    }
+    construct(i32 cap) { self->len = 0; self->cap = cap; }
+    destruct { self->len = 0; }
 }
-
-fn example() -> i32 {
-    let mut boxed = box Buffer(64);
-    let value = unbox boxed;
-    boxed = nil;
+pub impure fn main() -> i32 {
+    let mut owner = rc new Buffer(64);
+    if owner == nil { ret 1; };
+    let value = load owner;
+    owner = nil;
     value.cap
 }
 ```
 
-`box T` allocates storage for `T`, recursively default-initializes its members, and then runs a zero-argument
-constructor if `T` defines one. `box T(args...)` performs the same recursive default initialization, then calls
-`construct` with the supplied arguments. This means member pointers are `nil` and inline subobjects are already in a
-known state before `construct` runs.
-
-Box types are written much like pointers, but using a caret (`^`) instead
-of an asterisk (`*`):
-
-```
-fn example(i32^ boxed) -> i32;
-```
-
-To directly mutate the value of a box, use the `:=` mutation
-operator:
-
-```
-let val = box 5;
-val := 6;
-let result = unbox val; // 6
-```
-
-Note that `val` does not need to be mutable in this case. `let mut` permits reassignment of `val` but does not
-control the mutability of the stored value. In the example above, `:=` would be very similar to `*val = 6` in C.
+Three capabilities need an explicit future contract: managed enum payloads,
+managed globals and foreign managed ownership signatures. They are rejected,
+not translated through raw casts. For an optional owner, use a nullable managed
+field in a struct (`examples/rc_optional.hv`); for global state, pass a main-scoped
+owner explicitly; for foreign calls, use synchronous raw leases until a foreign
+ownership ABI is defined. Recursive RC graphs work through pointers, but strong
+cycles still require weak back-links or explicit breaking.
 
 ## Declarations
 
@@ -395,7 +665,7 @@ foreign "m" {
 }
 
 foreign "c" {
-    fn printf(str format, *) -> i32;
+    fn printf(cstr format, *) -> i32;
 }
 ```
 
@@ -429,8 +699,8 @@ In the current model, `extend` is behavioral only:
 - `destruct { ... }` defines an optional destructor hook.
 - `self` is provided implicitly inside both hooks and is pointer-like, so fields are accessed with `self->field`.
 
-Constructors run automatically after recursive default-initialization. Destructors run automatically when the final
-boxed reference is released. `extend` does not add fields or change ABI layout.
+RC constructors run after recursive default-initialization. RC destructors run when the final
+strong owner is released. GC/manual allocations reject lifecycle hooks. `extend` does not add fields or change ABI layout.
 
 ### Variable Declarations
 
@@ -506,7 +776,7 @@ Specifying `impure` on declarations will mark the function as impure, which mean
 An argument list can be ended with `*` to indicate that the function accepts a variable number of arguments:
 
 ```
-pub fn printf(str format, *) -> i32;
+pub fn printf(cstr format, *) -> i32;
 ```
 
 > [!WARNING]
@@ -515,7 +785,7 @@ pub fn printf(str format, *) -> i32;
 The following example shows usage of both a declaration and a defined function:
 
 ```
-pub fn printf(str fmt, *) -> i32;
+pub fn printf(cstr fmt, *) -> i32;
 
 pub fn main() -> i32 {
     printf("Hello, world!\n");
@@ -596,10 +866,10 @@ The canonical forms are `iter each <value-name> of <source-expression> { <body> 
 - The source expression runs exactly once before the loop. Its result is stored as an ordinary Haven aggregate value, forming a snapshot for this traversal.
 - Vectors yield float components at indices `0` through `dim - 1`. Matrices yield row-vector values at indices `0` through `rows - 1`; a row has the matrix's column width. Fixed arrays yield element values at indices `0` through `count - 1`. Nested row iteration therefore visits cells in row-major order.
 - The value binding and optional zero-based `u32` ordinal are immutable, scoped to the body and rebound each iteration. Neither is an implicit reference. Use `let mut copy = value` to change a local copy, or write an explicitly indexed mutable result. Reassigning elements of the original source does not change the values subsequently read from the snapshot.
-- Copying follows ordinary Haven value semantics; it does not deep-copy pointees or objects reachable through pointer/box elements. Existing purity and ownership rules continue to govern explicit references and loads.
+- Copying follows ordinary Haven value semantics; it does not deep-copy pointees or objects reachable through pointer/managed-handle elements. Existing purity and ownership rules continue to govern explicit references and loads.
 - Shape specialization resolves generic `fvec?` and `mat?` cardinalities and row types before LLVM lowering. A zero-length fixed array evaluates its source once and executes no body; a strict `index < count` bound avoids unsigned underflow. Empty vector/matrix literal syntax is not introduced.
 - `break`, `continue` and `ret` use existing loop semantics. `continue` advances to the next value; `break` leaves the current loop.
-- Scalars, strings, structs, pointers and boxes are not implicit iterable containers. Explicitly load a pointer to an aggregate when needed. The copied source can have a cost for large arrays; existing range loops let code address such arrays directly.
+- Scalars, strings, structs, pointers and managed handles are not implicit iterable containers. Explicitly load a pointer to an aggregate when needed. The copied source can have a cost for large arrays; existing range loops let code address such arrays directly.
 
 This is value iteration over existing fixed aggregates, not a generator, new collection protocol or a reference-iteration/ownership model.
 
@@ -627,7 +897,7 @@ fn shift(mat? m) = map each row of m { map each value of row { value + 1.0 } };
 
 - The source is evaluated once and captured before the first body evaluation. Elements are visited sequentially in ascending order. Vectors yield float cells, matrices yield row vectors, and fixed arrays yield their existing element type. Empty arrays still evaluate the source once and execute no body evaluations.
 - The result preserves **both source shape and element type**. Each body result must match the source element under existing assignment compatibility, including ordinary numeric conversion. A float result in an integer array remains an integer element after conversion; the array is not widened. A matrix body must return a row of the same width; use nested maps for scalar-cell transforms. This is not type-changing map, broadcasting or a collection protocol.
-- Values and optional zero-based `u32` indices are immutable and scoped to the body. The result is a distinct aggregate value; the map performs no implicit write to its source. Explicit body effects follow ordinary Haven rules. Changes to the original aggregate do not alter future reads from the snapshot. Pointer/box elements keep existing shallow value semantics.
+- Values and optional zero-based `u32` indices are immutable and scoped to the body. The result is a distinct aggregate value; the map performs no implicit write to its source. Explicit body effects follow ordinary Haven rules. Changes to the original aggregate do not alter future reads from the snapshot. Pointer/managed-handle elements keep existing shallow value semantics.
 - Every body must supply a result, even for an empty source. `break`, `continue` and `ret` are rejected throughout the body, including nested loops, because each visited element must supply one output. Called functions retain ordinary return behavior. `defer` retains its existing function-exit semantics.
 - Lowering uses existing Core value copies, indexed assignment and bounded loops. There are no lambdas, implicit in-place updates, parallel execution or allocator changes. Optimizers may eliminate copies or unroll loops; the language makes no blanket allocation or in-place guarantee.
 
@@ -651,7 +921,7 @@ let i32 total = fold each value of integers with i32 acc = 0 { acc + value };
 The form is `fold each <value-name> of <source-expression> with [<type>] <accumulator-name> = <seed-expression> { <body-result> }`. An optional annotation uses Haven's existing type-first binding order: `with i32 acc = 0`, rather than `with acc i32 = 0`. `fold`, `each` and `of` are reserved words. There is one value binding and one accumulator binding; no ordinal or multiple-accumulator syntax is introduced.
 
 - Evaluation is strict and sequential: evaluate and snapshot the source first, evaluate the seed once second, then execute the body once for each element in ascending ordinal order. The body result becomes the next accumulator automatically. The expression returns the final accumulator; an empty fixed array returns the seed without executing the body. There is no parallel reduction or reassociation; normal strict floating-point order applies.
-- Sources and snapshot/copy semantics are the same as value iteration: vectors yield float cells, matrices yield rows, and fixed arrays yield their element type. Mutating the original source in the seed or body cannot change the captured aggregate. Pointer/box elements retain ordinary shallow value semantics.
+- Sources and snapshot/copy semantics are the same as value iteration: vectors yield float cells, matrices yield rows, and fixed arrays yield their element type. Mutating the original source in the seed or body cannot change the captured aggregate. Pointer/managed-handle elements retain ordinary shallow value semantics.
 - The value and current accumulator are immutable, body-scoped value bindings. The compiler keeps the changing accumulator privately. Both names must be distinct. They are not visible in the source or seed expressions (an outer binding with the same name remains visible there). Explicitly copy into a `let mut` local when useful; return the next value through the body's final expression.
 - The accumulator type comes from the seed or explicit annotation and stays fixed throughout the fold. Each body result must be compatible under ordinary Haven assignment rules, including existing numeric conversions. Use `0.0` or an explicit `float` accumulator for floating-point sums; an integer seed does not automatically widen the accumulator based on later elements. Aggregate dimensions and fixed-array sizes must match. The body is checked even for an empty input and must produce a value.
 - `break`, `continue` and `ret` are rejected anywhere inside a fold body, including its nested loops or blocks. This first version requires every visited element to supply a next accumulator. Called functions use their own normal return rules; ordinary loops outside the fold retain their controls. `defer` retains its existing function-exit behavior; use ordinary calls/statements for effects that must happen per element.
@@ -681,13 +951,28 @@ until done {
 
 ### Mutation
 
-The `:=` operator mutates the value referenced by a pointer, cell, or box:
+The `:=` operator mutates the value referenced by a pointer or cell:
 
 ```
 ptr := 5;
 ```
 
-The equivalent syntax in C would be `*ptr = 5`.
+The equivalent syntax in C would be `*ptr = 5`. Supported targets are raw
+pointers, cells and strong GC/RC handles; weak handles, strings and function
+values are rejected during semantic analysis. Mutation is statement-only and
+requires an impure function. An immutable pointer binding can still be used with
+`:=`; `=` is used to rebind an owner or assign a field/array location.
+
+For `p := rhs`, evaluate `p` once, validate nonnil, retain its identity (and pin
+its GC payload), then evaluate `rhs`, acquire the replacement's ownership, release
+the old pointee contents, store and drop the temporary destination protection.
+Managed field/index assignments use the same lifetime protection. Receivers are
+evaluated before indices, and both before the RHS. Rebinding, clearing or moving
+the source during an index/RHS does not redirect the saved destination or destroy
+it early. Normal exit, `ret`, `break` and `continue` release temporary guards.
+Nil dereference aborts before evaluating that operation's RHS. Raw pointer lifetime
+remains the programmer's responsibility; these guards do not make dangling raw
+pointers safe. Pointee `nil` values are allowed whenever that pointee is pointer-like.
 
 ### ret
 
@@ -705,7 +990,7 @@ On function exit, deferred expressions run before the compiler's ownership clean
 In this example, the string "hello from defer" is printed after the string "Hello, world!". `defer` can be used anywhere within a function and can be very useful for memory and error management.
 
 ```
-pub fn printf(str fmt, *) -> i32;
+pub fn printf(cstr fmt, *) -> i32;
 
 pub fn main() -> i32 {
     defer printf("hello from defer\n");

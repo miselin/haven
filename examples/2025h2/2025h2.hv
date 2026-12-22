@@ -1,10 +1,11 @@
+// Historical 2025 syntax sketch; see examples/cube for maintained graphics syntax.
 foreign "m" {
     fn fabsf(float x) -> float;
     fn sqrtf(float x) -> float;
 }
 
 foreign "c" {
-    fn printf(str format, *) -> i32;
+    fn printf(cstr format, *) -> i32;
 }
 
 type Result = struct {
@@ -12,9 +13,9 @@ type Result = struct {
     fvec3 eigenvector;
 };
 
-// Demonstrating syntax - usually no need to pass fvec as a box
-impure fn vec-mul-mat(fvec3 ^v, mat3x3 m) -> fvec3 {
-    (unbox v) * m
+// Demonstrating syntax - usually no need to pass fvec as an RC owner
+impure fn vec-mul-mat(rc fvec3* v, mat3x3 m) -> fvec3 {
+    (load v) * m
 }
 
 fn vec-dot(fvec3 a, fvec3 b) -> float {
@@ -29,14 +30,14 @@ impure fn vec-norm(fvec3 v) -> fvec3 {
 
 impure fn power_iter(mat3x3 m) -> Result {
     // fvec3 inferred from vector initializer
-    let eigenvector = box <1.0, 1.0, 1.0>;
-    let eigenvalue = box 0.0;
+    let eigenvector = rc new (<1.0, 1.0, 1.0>);
+    let eigenvalue = rc new (0.0);
 
     while 1 {
         let v = vec-mul-mat(eigenvector, m);
-        let new-eigenvalue = vec-dot(v, unbox eigenvector);
+        let new-eigenvalue = vec-dot(v, load eigenvector);
 
-        if fabsf(new-eigenvalue - (unbox eigenvalue)) < 0.000001 {
+        if fabsf(new-eigenvalue - (load eigenvalue)) < 0.000001 {
             eigenvalue := new-eigenvalue;
             break;
         };
@@ -47,7 +48,7 @@ impure fn power_iter(mat3x3 m) -> Result {
     };
 
     // fn return type provides the context to understand the initializer
-    { unbox eigenvalue, unbox eigenvector }
+    { load eigenvalue, load eigenvector }
 }
 
 pub impure fn main() -> i32 {

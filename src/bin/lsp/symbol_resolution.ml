@@ -340,7 +340,7 @@ let maybe_pick_type_decl state id priority =
 let rec walk_type state (ty : Core.haven_type) =
   maybe_pick state (hover_candidate ty.loc 20 (type_contents ty));
   match ty.value with
-  | Core.CellType inner | PointerType inner | BoxType inner ->
+  | Core.ManagedType (_, inner) | Core.CellType inner | PointerType inner ->
       walk_type state inner
   | Core.ArrayType arr -> walk_type state arr.value.element
   | Core.FunctionType fn_ty ->
@@ -481,6 +481,9 @@ and walk_expression state env (expr : Core.expression) =
     (fun contents -> maybe_pick state (hover_candidate expr.loc 10 contents))
     (expression_contents state.typing expr);
   match expr.value with
+  | Core.Memory mem ->
+      Option.iter (walk_expression state env) mem.value.operand;
+      Option.iter (walk_type state) mem.value.ty
   | Core.Binary binary ->
       walk_expression state env binary.value.left;
       walk_expression state env binary.value.right
@@ -495,22 +498,16 @@ and walk_expression state env (expr : Core.expression) =
       | Core.Enum enum_lit -> enum_literal_hover state expr enum_lit
       | _ -> ())
   | Nil | Zero -> ()
-  | Fill inner
-  | ToBool inner
-  | SizeExpr inner
-  | BoxExpr inner
-  | Unbox inner
-  | Ref inner
-  | Load inner ->
+  | Fill inner | ToBool inner | SizeExpr inner | Ref inner | Load inner ->
       walk_expression state env inner
-  | BoxConstruct box ->
-      walk_type state box.value.ty;
-      List.iter (walk_expression state env) box.value.args
+  | ConstructAllocation allocation ->
+      walk_type state allocation.value.ty;
+      List.iter (walk_expression state env) allocation.value.args
   | Initializer init -> List.iter (walk_expression state env) init.value.exprs
   | As cast ->
       walk_type state cast.value.target_type;
       walk_expression state env cast.value.inner
-  | SizeType ty | BoxType ty -> walk_type state ty
+  | SizeType ty -> walk_type state ty
   | Match match_expr ->
       walk_expression state env match_expr.value.expr;
       let scrutinee_resolved =
@@ -723,7 +720,7 @@ let maybe_add_type_decl_highlight state kind (id : Core.identifier) =
 
 let rec highlight_type state (ty : Core.haven_type) =
   match ty.value with
-  | Core.CellType inner | PointerType inner | BoxType inner ->
+  | Core.ManagedType (_, inner) | Core.CellType inner | PointerType inner ->
       highlight_type state inner
   | Core.ArrayType arr -> highlight_type state arr.value.element
   | Core.FunctionType fn_ty ->
@@ -773,6 +770,9 @@ let highlight_match_pattern state env scrutinee_resolved
 
 let rec highlight_expression state env (expr : Core.expression) =
   match expr.value with
+  | Core.Memory mem ->
+      Option.iter (highlight_expression state env) mem.value.operand;
+      Option.iter (highlight_type state) mem.value.ty
   | Core.Binary binary ->
       highlight_expression state env binary.value.left;
       highlight_expression state env binary.value.right
@@ -800,23 +800,17 @@ let rec highlight_expression state env (expr : Core.expression) =
                    enum_lit.value.enum_variant.value))
       | _ -> ())
   | Nil | Zero -> ()
-  | Fill inner
-  | ToBool inner
-  | SizeExpr inner
-  | BoxExpr inner
-  | Unbox inner
-  | Ref inner
-  | Load inner ->
+  | Fill inner | ToBool inner | SizeExpr inner | Ref inner | Load inner ->
       highlight_expression state env inner
-  | BoxConstruct box ->
-      highlight_type state box.value.ty;
-      List.iter (highlight_expression state env) box.value.args
+  | ConstructAllocation allocation ->
+      highlight_type state allocation.value.ty;
+      List.iter (highlight_expression state env) allocation.value.args
   | Initializer init ->
       List.iter (highlight_expression state env) init.value.exprs
   | As cast ->
       highlight_type state cast.value.target_type;
       highlight_expression state env cast.value.inner
-  | SizeType ty | BoxType ty -> highlight_type state ty
+  | SizeType ty -> highlight_type state ty
   | Match match_expr ->
       highlight_expression state env match_expr.value.expr;
       let scrutinee_resolved =

@@ -1,3 +1,34 @@
+type memory_kind = Manual | Gc | Rc | WeakRc
+type allocation_failure = ReturnNil | Abort
+
+type memory_operation =
+  | Allocate of memory_kind * allocation_failure
+  | Move
+  | Free
+  | Lease of bool
+  | EndLease
+  | Downgrade
+  | Upgrade
+  | Collect
+
+let memory_kind_to_string = function
+  | Manual -> ""
+  | Gc -> "gc "
+  | Rc -> "rc "
+  | WeakRc -> "weak rc "
+
+let memory_operation_to_string = function
+  | Allocate (kind, failure) ->
+      memory_kind_to_string kind ^ "new" ^ if failure = Abort then "!" else ""
+  | Move -> "move"
+  | Free -> "free"
+  | Lease false -> "lease"
+  | Lease true -> "unsafe lease"
+  | EndLease -> "end lease"
+  | Downgrade -> "downgrade"
+  | Upgrade -> "upgrade"
+  | Collect -> "gc_collect"
+
 type signedness = Signed | Unsigned
 type numeric_type = { signedness : signedness; bits : int }
 type vec_kind = FloatVec
@@ -103,3 +134,17 @@ let vec_type_to_string { kind; dimension } =
 let mat_type_to_string { kind; rows; columns } =
   let prefix = match kind with FloatMat -> "fmat" | GenericMat -> "mat" in
   Printf.sprintf "%s%dx%d" prefix rows columns
+
+let utf32_of_string text =
+  let rec loop i values =
+    if i = String.length text then List.rev values
+    else
+      let decoded = String.get_utf_8_uchar text i in
+      if not (Uchar.utf_decode_is_valid decoded) then
+        invalid_arg "invalid UTF-8 scalar"
+      else
+        loop
+          (i + Uchar.utf_decode_length decoded)
+          (Uchar.to_int (Uchar.utf_decode_uchar decoded) :: values)
+  in
+  loop 0 []

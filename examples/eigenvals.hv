@@ -1,4 +1,4 @@
-pub impure fn printf(str fmt, *) -> i32;
+pub impure fn printf(cstr fmt, *) -> i32;
 impure fn sqrtf(float x) -> float;
 impure fn fabsf(float x) -> float;
 

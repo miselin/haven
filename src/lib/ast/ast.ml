@@ -6,3 +6,4 @@ module Pretty = Pretty
 module Analysis = Analysis
 module ConstantFold = Analysis.ConstantFold
 module Llvm_ir = Llvm_ir
+module Memory_runtime = Memory_runtime

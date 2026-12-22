@@ -97,8 +97,8 @@ fn initialize(u32 seed) -> Network {
     result
 }
 fn update(Network n, Network g) -> Network = { n.w1 - g.w1, n.b1 - g.b1, n.w2 - g.w2, n.b2 - g.b2 };
-pub impure fn main(i32 argc, str* argv) -> i32 {
-    let seed = if argc > 1 { as<u32>(atoi(argv[1])) } else { as<u32>(1337) };
+pub impure fn main(i32 argc, cstr[1]* argv) -> i32 {
+    let seed = if argc > 1 { as<u32>(atoi(argv[1][0])) } else { as<u32>(1337) };
     let mut n = initialize(seed);
     let analytic = gradient(n);
     let mut maximum_error = 0.0;

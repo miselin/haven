@@ -106,6 +106,7 @@ let rec walk_haven_type predicate acc (ty : haven_type) =
   | FloatType | VoidType | StringType ->
       acc
   | CustomType _ -> acc
+  | ManagedType (_, inner) -> walk_haven_type predicate acc inner
   | CellType inner -> walk_haven_type predicate acc inner
   | FunctionType fn ->
       let acc = add_if predicate (FunctionType fn) acc in
@@ -114,7 +115,6 @@ let rec walk_haven_type predicate acc (ty : haven_type) =
       in
       walk_haven_type predicate acc fn.value.return_type
   | PointerType inner -> walk_haven_type predicate acc inner
-  | BoxType inner -> walk_haven_type predicate acc inner
   | ArrayType arr ->
       let acc = add_if predicate (ArrayType arr) acc in
       walk_haven_type predicate acc arr.value.element
@@ -212,9 +212,20 @@ and walk_expression predicate acc expr =
       let acc = add_if predicate (MatchExpr m) acc in
       let acc = walk_expression predicate acc m.value.expr in
       List.fold_left (walk_match_arm predicate) acc m.value.arms
-  | BoxExpr e -> walk_expression predicate acc e
-  | BoxType t -> walk_haven_type predicate acc t
-  | Unbox e -> walk_expression predicate acc e
+  | Memory mem ->
+      let acc =
+        Option.fold ~none:acc
+          ~some:(walk_expression predicate acc)
+          mem.value.operand
+      in
+      Option.fold ~none:acc ~some:(walk_haven_type predicate acc) mem.value.ty
+  | With w ->
+      let acc =
+        List.fold_left
+          (fun acc (source, _) -> walk_expression predicate acc source)
+          acc w.value.leases
+      in
+      walk_block predicate acc w.value.body
   | Ref e -> walk_expression predicate acc e
   | Load e -> walk_expression predicate acc e
   | Call c ->

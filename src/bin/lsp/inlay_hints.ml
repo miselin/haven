@@ -38,6 +38,10 @@ let maybe_add_hint query_range acc loc text =
 let rec walk_expression typing type_env query_range acc (expr : Core.expression)
     =
   match expr.value with
+  | Core.Memory mem ->
+      Option.fold ~none:acc
+        ~some:(walk_expression typing type_env query_range acc)
+        mem.value.operand
   | Core.Binary binary ->
       let acc =
         walk_expression typing type_env query_range acc binary.value.left
@@ -47,24 +51,18 @@ let rec walk_expression typing type_env query_range acc (expr : Core.expression)
       walk_expression typing type_env query_range acc unary.value.inner
   | Block block -> walk_block typing type_env query_range acc block
   | Literal _ | Identifier _ | Nil | Zero -> acc
-  | Fill inner
-  | ToBool inner
-  | SizeExpr inner
-  | BoxExpr inner
-  | Unbox inner
-  | Ref inner
-  | Load inner ->
+  | Fill inner | ToBool inner | SizeExpr inner | Ref inner | Load inner ->
       walk_expression typing type_env query_range acc inner
-  | BoxConstruct box ->
+  | ConstructAllocation allocation ->
       List.fold_left
         (walk_expression typing type_env query_range)
-        acc box.value.args
+        acc allocation.value.args
   | Initializer init ->
       List.fold_left
         (walk_expression typing type_env query_range)
         acc init.value.exprs
   | As cast -> walk_expression typing type_env query_range acc cast.value.inner
-  | SizeType _ | BoxType _ -> acc
+  | SizeType _ -> acc
   | Match match_expr ->
       let acc =
         walk_expression typing type_env query_range acc match_expr.value.expr

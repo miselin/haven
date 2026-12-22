@@ -99,18 +99,27 @@ module Cleanup = struct
                       match_expr.value.arms;
                 };
             }
-      | Core.BoxExpr inner -> Core.BoxExpr (clean_expression typed inner)
-      | Core.BoxConstruct box ->
-          Core.BoxConstruct
+      | Core.Memory mem ->
+          Core.Memory
             {
-              box with
+              mem with
               value =
                 {
-                  box.value with
-                  args = List.map (clean_expression typed) box.value.args;
+                  mem.value with
+                  operand =
+                    Option.map (clean_expression typed) mem.value.operand;
                 };
             }
-      | Core.Unbox inner -> Core.Unbox (clean_expression typed inner)
+      | Core.ConstructAllocation allocation ->
+          Core.ConstructAllocation
+            {
+              allocation with
+              value =
+                {
+                  allocation.value with
+                  args = List.map (clean_expression typed) allocation.value.args;
+                };
+            }
       | Core.Ref inner -> Core.Ref (clean_expression typed inner)
       | Core.Load inner -> Core.Load (clean_expression typed inner)
       | Core.Call call ->
@@ -148,7 +157,7 @@ module Cleanup = struct
       | Core.Mutate write ->
           clean_write_like typed (fun write -> Core.Mutate write) write
       | ( Core.Identifier _ | Core.Literal _ | Core.SizeType _ | Core.Nil
-        | Core.Zero | Core.BoxType _ ) as value ->
+        | Core.Zero ) as value ->
           value
     in
     { expr with value = cleaned_value }

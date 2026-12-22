@@ -1,0 +1,10 @@
+pub impure fn new_owner() -> rc i32* {
+    rc new (as<i32>(5))
+}
+
+pub impure fn main() -> i32 {
+    let mut owner = new_owner();
+    let inner = load owner;
+    owner = nil;
+    inner
+}

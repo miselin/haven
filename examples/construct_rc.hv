@@ -15,8 +15,8 @@ extend Buffer with {
 }
 
 pub impure fn main() -> i32 {
-    let mut boxed = box Buffer(64);
-    let value = unbox boxed;
-    boxed = nil;
+    let mut owner = rc new Buffer(64);
+    let value = load owner;
+    owner = nil;
     value.cap
 }

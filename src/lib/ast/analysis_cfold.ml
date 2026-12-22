@@ -300,18 +300,26 @@ module ConstantFold = struct
                       match_expr.value.arms;
                 };
             }
-      | Core.BoxExpr inner -> Core.BoxExpr (fold_expression inner)
-      | Core.BoxConstruct box ->
-          Core.BoxConstruct
+      | Core.Memory mem ->
+          Core.Memory
             {
-              box with
+              mem with
               value =
                 {
-                  box.value with
-                  args = List.map fold_expression box.value.args;
+                  mem.value with
+                  operand = Option.map fold_expression mem.value.operand;
                 };
             }
-      | Core.Unbox inner -> Core.Unbox (fold_expression inner)
+      | Core.ConstructAllocation allocation ->
+          Core.ConstructAllocation
+            {
+              allocation with
+              value =
+                {
+                  allocation.value with
+                  args = List.map fold_expression allocation.value.args;
+                };
+            }
       | Core.Ref inner -> Core.Ref (fold_expression inner)
       | Core.Load inner -> Core.Load (fold_expression inner)
       | Core.Call call ->
@@ -344,14 +352,13 @@ module ConstantFold = struct
       | Core.Assign write -> Core.Assign (fold_write write)
       | Core.Mutate write -> Core.Mutate (fold_write write)
       | Core.Literal literal -> Core.Literal (fold_literal literal)
-      | ( Core.Identifier _ | Core.SizeType _ | Core.Nil | Core.Zero
-        | Core.BoxType _ ) as value ->
+      | (Core.Identifier _ | Core.SizeType _ | Core.Nil | Core.Zero) as value ->
           value
     in
     let expr = { expr with value } in
     match expr.value with
-    | Core.Literal _ | Core.Identifier _ | Core.Nil | Core.Zero
-    | Core.SizeType _ | Core.BoxType _ | Core.BoxConstruct _ ->
+    | Core.Literal _ | Core.Identifier _ | Core.Nil | Core.Zero | Core.Memory _
+    | Core.SizeType _ | Core.ConstructAllocation _ ->
         expr
     | Core.Block block when block.value.statements = [] -> (
         match block.value.result with Some result -> result | None -> expr)

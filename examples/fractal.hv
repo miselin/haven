@@ -1,4 +1,4 @@
-pub impure fn printf(str fmt, *) -> i32;
+pub impure fn printf(cstr fmt, *) -> i32;
 
 pub impure fn rand() -> i32;
 

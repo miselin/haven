@@ -2,11 +2,13 @@
  (name haven_ast)
  (public_name haven.ast)
  (modules
+  collection_types
   analysis_asserts
   analysis_cfold
   analysis
   analysis_cleanup
   analysis_ownership
+  analysis_memory
   analysis_purity
   analysis_semantic
   analysis_specialize
@@ -19,6 +21,7 @@
   core_ast
   imports
   llvm_ir
+  memory_runtime
   platform_defaults
   platform_defaults_common
   platform_defaults_darwin

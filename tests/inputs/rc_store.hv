@@ -1,0 +1,8 @@
+pub impure fn sut() -> i32 {
+    let mut boxed = rc new (as<i32>(5));
+    // TODO: this should be implicitly converting to the mutation target type
+    boxed := as<i32>(10);
+    let inner = load boxed;
+    boxed = nil;
+    inner
+}

@@ -28,12 +28,12 @@ pub impure fn sut() -> i32 {
     count = 0;
     let fvec3 integers = fill integer(ref count);
     if count != 1 || integers.z != 5.0 { ret 6; };
-    // Existing shallow box-element copies retain their ordinary ownership.
-    let mut i32^[2] boxes = {box as<i32>(3), box as<i32>(4)};
+    // Existing shallow RC-element copies retain their ordinary ownership.
+    let mut rc i32*[2] boxes = {rc new (as<i32>(3)), rc new (as<i32>(4))};
     let copied = map each b of boxes { b };
     boxes[0] = nil;
-    if unbox copied[0] != 3 || unbox copied[1] != 4 { ret 7; };
+    if load copied[0] != 3 || load copied[1] != 4 { ret 7; };
     copied[1] := 8;
-    if unbox boxes[1] != 8 { ret 8; };
+    if load boxes[1] != 8 { ret 8; };
     0
 }

@@ -33,16 +33,18 @@
 
 (* Main keywords *)
 %token PUB MODULE FN MUT IF ELSE LET WHILE UNTIL BREAK CONTINUE MATCH AS ITER
-%token FILL MAP
+%token LIST FILL MAP
 %token LOAD RET STRUCT TYPE NIL ZERO DEFER IMPURE ENUM IMPORT CIMPORT SIZE
-%token BOX UNBOX INTRINSIC FOREIGN DATA STATE VEC MAT FUNCTION
+%token NEW GC RC WEAK FREE MOVE UNSAFE DOWNGRADE UPGRADE GC_COLLECT
+%token INTRINSIC FOREIGN DATA STATE VEC MAT FUNCTION
 %token VAFUNCTION CELL REF EXTEND WITH CONSTRUCT DESTRUCT FOLD EACH OF
 
 (* Operator precedence table *)
+%nonassoc ALLOCATION
 %left LOGIC_OR
 %left LOGIC_AND
 %left BITWISE_OR
-%left BITWISE_XOR
+%left BITWISE_XOR CARET
 %left BITWISE_AND
 %left EQEQ BANGEQ
 %left LT GT LE GE
@@ -102,7 +104,7 @@ fn_forward_decl:
   ;
 
 fn_header:
-  visibility=visibility_opt impure=boption(IMPURE) FN name=identifier LPAREN p=params RPAREN rt=return_type?
+  visibility=visibility_opt impure=boption(IMPURE) FN name=function_identifier LPAREN p=params RPAREN rt=return_type?
     { mk_loc $startpos $endpos { visibility; impure; name; definition = None; expression_body = false; intrinsic = None; params = p; return_type = rt; vararg = p.value.vararg } }
   ;
 return_type: ARROW t=haven_type { t } ;
@@ -268,16 +270,35 @@ expr:
   | l=expr GE r=expr { mk_binary $startpos $endpos GreaterThanOrEqual l r }
   | u=unary { u }
 
+allocation_kind:
+  | { Manual }
+  | GC { Gc }
+  | RC { Rc }
+  ;
+
+allocation_failure:
+  | { ReturnNil }
+  | BANG { Abort }
+  ;
+
+memory_operand:
+  | e=expr AS id=identifier { (e, id) }
+  ;
+
 unary:
+  | kind=allocation_kind NEW failure=allocation_failure t=haven_type LPAREN args=expr_seq RPAREN { let target = mk_expr $startpos $endpos(t) (Memory (mk_loc $startpos $endpos(t) { op = Allocate (kind, failure); operand = None; ty = Some t })) in mk_expr $startpos $endpos (Call (mk_loc $startpos $endpos { target; params = args })) }
+  | kind=allocation_kind NEW failure=allocation_failure LPAREN e=expr RPAREN { mk_expr $startpos $endpos (Memory (mk_loc $startpos $endpos { op = Allocate (kind, failure); operand = Some e; ty = None })) }
+  | kind=allocation_kind NEW failure=allocation_failure t=haven_type %prec ALLOCATION { mk_expr $startpos $endpos (Memory (mk_loc $startpos $endpos { op = Allocate (kind, failure); operand = None; ty = Some t })) }
+  | MOVE e=unary { mk_expr $startpos $endpos (Memory (mk_loc $startpos $endpos { op = Move; operand = Some e; ty = None })) }
+  | FREE e=unary { mk_expr $startpos $endpos (Memory (mk_loc $startpos $endpos { op = Free; operand = Some e; ty = None })) }
+  | DOWNGRADE e=unary { mk_expr $startpos $endpos (Memory (mk_loc $startpos $endpos { op = Downgrade; operand = Some e; ty = None })) }
+  | UPGRADE e=unary { mk_expr $startpos $endpos (Memory (mk_loc $startpos $endpos { op = Upgrade; operand = Some e; ty = None })) }
   | FILL e=unary { mk_expr $startpos $endpos (Fill e) }
   | BANG i=unary { mk_unary $startpos $endpos Not i }
   | MINUS i=unary %prec UMINUS { mk_unary $startpos $endpos Negate i }
   | TILDE i=unary { mk_unary $startpos $endpos Complement i }
   | REF e=unary { mk_expr $startpos $endpos (Ref e) }
   | LOAD e=unary { mk_expr $startpos $endpos (Load e) }
-  | BOX e=unary { mk_expr $startpos $endpos (BoxExpr e) }
-  | BOX t=box_type { mk_expr $startpos $endpos (BoxType t) }
-  | UNBOX e=unary { mk_expr $startpos $endpos (Unbox e) }
   | p=postfix { p }
   ;
 
@@ -300,6 +321,9 @@ primary:
   | i=identifier { mk_expr $startpos $endpos (Identifier i) }
   | i=if_expr { mk_expr $startpos $endpos (If i) }
   | m=match_expr { mk_expr $startpos $endpos (Match m) }
+  | GC_COLLECT LPAREN RPAREN { mk_expr $startpos $endpos (Memory (mk_loc $startpos $endpos { op = Collect; operand = None; ty = None })) }
+  | WITH leases=separated_nonempty_list(COMMA, memory_operand) body=block { mk_expr $startpos $endpos (With (mk_loc $startpos $endpos { unsafe = false; leases; body })) }
+  | UNSAFE WITH leases=separated_nonempty_list(COMMA, memory_operand) body=block { mk_expr $startpos $endpos (With (mk_loc $startpos $endpos { unsafe = true; leases; body })) }
   | AS LT t=haven_type GT LPAREN e=expr RPAREN { mk_expr $startpos $endpos (As (mk_loc $startpos $endpos { target_type = t; inner = e })) }
   | SIZE LT t=haven_type GT { mk_expr $startpos $endpos (SizeType t) }
   | SIZE LPAREN e=expr RPAREN { mk_expr $startpos $endpos (SizeExpr e) }
@@ -384,36 +408,42 @@ enum_literal:
 
 contained_type_list: t=delimited(LT, separated_nonempty_list(COMMA, haven_type), GT) { t } ;
 
-identifier: i=IDENT { mk_id i $startpos $endpos } ;
+function_identifier:
+  | id=identifier { id }
+  | FREE { mk_id "free" $startpos $endpos }
+  ;
+
+identifier:
+  | i=IDENT { mk_id i $startpos $endpos }
+  | RC { mk_id "rc" $startpos $endpos }
+  | GC { mk_id "gc" $startpos $endpos }
+  | WEAK { mk_id "weak" $startpos $endpos }
+  | LIST { mk_id "list" $startpos $endpos }
+  ;
 
 (** TYPES **)
 
 haven_type:
+  | GC t=type_primary STAR { mk_loc $startpos $endpos (ManagedType (Gc, t)) }
+  | RC t=type_primary STAR { mk_loc $startpos $endpos (ManagedType (Rc, t)) }
+  | WEAK RC t=type_primary STAR { mk_loc $startpos $endpos (ManagedType (WeakRc, t)) }
   | t=type_primary { t }
   | t=haven_type STAR { mk_loc $startpos $endpos (PointerType t) }
-  | t=haven_type CARET {
-      let ty : haven_type_desc = BoxType t in
-      mk_loc $startpos $endpos ty
-    }
   | t=haven_type LBRACKET c=integer_literal RBRACKET { mk_loc $startpos $endpos (ArrayType (mk_loc $startpos $endpos { element = t; count = c })) }
   ;
 
 (* Bare named BOX operands follow the value-expression path; lowering resolves
    registered type names there. Builtin and structural types retain the explicit
    type path. Avoid two identifier reductions at fold's WITH boundary. *)
-box_type:
-  | t=non_named_type_primary { t }
-  | t=box_type STAR { mk_loc $startpos $endpos (PointerType t) }
-  | t=box_type CARET { let ty : haven_type_desc = BoxType t in mk_loc $startpos $endpos ty }
-  | t=box_type LBRACKET c=integer_literal RBRACKET { mk_loc $startpos $endpos (ArrayType (mk_loc $startpos $endpos { element = t; count = c })) }
-  ;
-
 type_primary:
   | t=non_named_type_primary { t }
-  | i=identifier { mk_loc $startpos $endpos (CustomType { name = i; }) }
+  | i=IDENT { mk_loc $startpos $endpos (CustomType { name = mk_id i $startpos(i) $endpos(i); }) }
   ;
 
 non_named_type_primary:
+  | LIST t=type_primary {
+      mk_loc $startpos $endpos (TemplatedType (mk_loc $startpos $endpos { outer = mk_id "list" $startpos $endpos; inner = [t] }))
+    }
   | t=builtin_type { t }
   | CELL LT t=haven_type GT { mk_loc $startpos $endpos (CellType t) }
   | FUNCTION LT LPAREN p=separated_list(COMMA, haven_type) RPAREN ARROW r=haven_type GT {

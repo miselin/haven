@@ -2,49 +2,34 @@ open Test_support
 
 let run () =
   List.iter
-    (fun (label, prefix, operand, expect_type) ->
+    (fun (allocation, expected_value) ->
       let source =
-        prefix
-        ^ "pub impure fn boundary(fvec2 vector) -> float = fold each value of \
-           unbox box " ^ operand ^ " with acc = 0.0 { acc + value };"
+        "type Vector = fvec2; pub impure fn boundary(fvec2 vector) -> float { \
+         let holder = " ^ allocation
+        ^ "; fold each value of load holder with acc = 0.0 { acc + value } }"
       in
       let core = parse_to_core source in
       let fn = find_named_function "boundary" core in
-      (match
-         (Option.get (Option.get fn.value.definition).value.result).value
-       with
-      | Core.Block
-          {
-            value = { statements = { value = Core.Let snapshot; _ } :: _; _ };
-            _;
-          } -> (
-          match snapshot.value.init_expr.value with
-          | Core.Unbox boxed -> (
-              match (boxed.value, expect_type) with
-              | Core.BoxExpr { value = Core.Identifier id; _ }, false ->
-                  assert_true
-                    (label ^ " boxes the variable value")
-                    (id.value = "vector")
-              | Core.BoxType { value = Core.CustomType custom; _ }, true ->
-                  assert_true
-                    (label ^ " resolves the registered type after parsing")
-                    (custom.name.value = "Vector")
-              | _ -> failwith (label ^ " incorrect boxing lowering"))
-          | _ -> failwith "expected unboxed snapshot")
-      | _ -> failwith "expected fold source snapshot");
+      let body = Option.get fn.value.definition in
+      (match (List.hd body.value.statements).value with
+      | Core.Let owner -> (
+          match owner.value.init_expr.value with
+          | Core.Memory memory ->
+              assert_true "explicit value/type allocation lowering"
+                (memory.value.operand <> None = expected_value)
+          | _ -> failwith "expected qualified allocation")
+      | _ -> failwith "expected explicit owner binding");
       let pipeline = Analysis.Pipeline.run_core core in
       List.iter
-        (assert_no_diagnostics label)
+        (assert_no_diagnostics "qualified allocation / fold boundary")
         [
           pipeline.typing.diagnostics;
           pipeline.semantic.diagnostics;
           pipeline.verify.diagnostics;
           pipeline.ownership.diagnostics;
+          pipeline.purity.diagnostics;
         ])
-    [
-      ("fold WITH/value boundary", "", "vector", false);
-      ("fold WITH/type boundary", "type Vector = fvec2;\n", "Vector", true);
-    ];
+    [ ("rc new (vector)", true); ("rc new Vector", false) ];
   let fold_source =
     "fn fold_sum(fvec3 v) -> float = fold each value of v with acc = 0.0 { acc \
      + value };"

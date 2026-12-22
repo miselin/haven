@@ -24,12 +24,16 @@ pub impure fn sut() -> i32 {
     if (fold each x of values with seed = seed { seed - x }) != 93 { ret 8; };
     let nonassociative = fold each value of Vec<100000000000000000000.0, -100000000000000000000.0, 3.0> with acc = 0.0 { acc + value };
     if nonassociative != 3.0 { ret 9; };
-    // BOX identifier reaches the existing value/type boundary on fold's WITH.
+    // Bind owners explicitly before loading fold snapshots.
     let fold_input = Vec<2.0, 4.0>;
-    let boxed_value = fold each value of unbox box fold_input with acc = 0.0 { acc + value };
-    let boxed_type = fold each value of unbox box Vector with acc = 3.0 { acc + value };
-    let builtin_type = fold each value of unbox box fvec2 with acc = 3.0 { acc + value };
-    let parenthesized = fold each value of unbox box (fold_input) with acc = 0.0 { acc + value };
+    let copied_owner = rc new (fold_input);
+    let typed_owner = rc new Vector;
+    let builtin_owner = rc new fvec2;
+    let parenthesized_owner = rc new ((fold_input));
+    let boxed_value = fold each value of load copied_owner with acc = 0.0 { acc + value };
+    let boxed_type = fold each value of load typed_owner with acc = 3.0 { acc + value };
+    let builtin_type = fold each value of load builtin_owner with acc = 3.0 { acc + value };
+    let parenthesized = fold each value of load parenthesized_owner with acc = 0.0 { acc + value };
     if boxed_value != 6.0 || boxed_type != 3.0 || builtin_type != boxed_type || parenthesized != boxed_value { ret 10; };
     0
 }
