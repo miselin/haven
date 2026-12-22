@@ -8,14 +8,15 @@ The first by-value record class is intentionally exact:
 typedef struct { int x; unsigned int y; } Pair32;
 ```
 
-Two **direct** 32-bit integer fields, ordinary layout, size eight bytes,
-alignment four bytes. Either signedness is allowed. Clang's target macros
+Two **direct, unqualified** 32-bit integer fields, ordinary layout, size eight
+bytes, alignment four bytes. Either signedness is allowed. Clang's target macros
 and LLVM's native target must both identify Apple AArch64 before `cimport`
 admits this class. The compiler also verifies the LLVM layout size/alignment.
 
 Field typedefs are deliberately excluded for now. The importer's general
-alias handling can lose enum width, alignment, and compiler-vector information;
+alias handling can lose alignment and compiler-vector information;
 a supposedly integer alias is not adequate proof of the C representation.
+Verified enum storage does not admit enum fields to this aggregate class.
 Record-name aliases such as the `Pair32` typedef above are supported.
 Packed/aligned records, bitfields, vectors, nested aggregates, other field
 counts, and other targets remain guarded. Pointer-based wrappers remain the

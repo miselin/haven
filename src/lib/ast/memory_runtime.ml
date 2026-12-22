@@ -364,12 +364,10 @@ static int haven_decode(const unsigned char *p, size_t n, size_t *i, uint32_t *o
   *out=c; return 1;
 }
 /* Copy/convert into a newly owned immutable text object. encoding: 0 copy,
-   1 UTF-8 decode cstr -> str, 2 UTF-8 encode str -> cstr (reject U+0000). */
-void *__haven_text_new(void *input, int source_bytes, int target_bytes,
-                      int encoding, int kind) {
-  if (!input) return NULL;
+   1 UTF-8 decode bytes -> str, 2 UTF-8 encode str -> cstr (reject U+0000). */
+static void *haven_text_copy(void *input, int source_bytes, int target_bytes,
+                             int encoding, int kind, size_t n) {
   haven_sequence *src = source_bytes ? NULL : input;
-  size_t n = input ? (source_bytes ? strlen(input) : src->length) : 0;
   size_t count = 0;
   if (encoding == 1) {
     size_t i=0; uint32_t c;
@@ -407,6 +405,16 @@ void *__haven_text_new(void *input, int source_bytes, int target_bytes,
   dest->length=count;
   if(kind==2)__haven_gc_unpin(owner);
   return owner;
+}
+void *__haven_text_new(void *input, int source_bytes, int target_bytes,
+                      int encoding, int kind) {
+  if (!input) return NULL;
+  size_t n = source_bytes ? strlen(input) : ((haven_sequence *)input)->length;
+  return haven_text_copy(input,source_bytes,target_bytes,encoding,kind,n);
+}
+void *__haven_str_from_utf8_bytes(void *input, size_t n, int kind) {
+  if (!input || n > PTRDIFF_MAX) return NULL;
+  return haven_text_copy(input,1,0,1,kind,n);
 }
 /* A text lease pins the backing as well as its owning header. */
 void *__haven_text_lease(void *owner, int kind, int bytes) {

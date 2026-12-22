@@ -15,17 +15,50 @@ the executable.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
+- External C globals. Top-level `const` objects import as immutable `data`,
+  including qualified typedefs, arrays, and constant pointer objects. Other
+  globals import as mutable `state`; `const char *` is a mutable pointer,
+  while `char *const` is an immutable pointer.
+- Complete C enums whose backing integer and ordinary layout Clang can verify,
+  including narrow fixed-base enums, signed/unsigned 64-bit values, aliases,
+  and implicit enumerators.
+- Object-like integer constant macros, including literals, macro references,
+  and integer expressions. Clang determines their values and target integer
+  types, preserving signedness and values through 64 bits. Expressions needing
+  casts, `sizeof`, enum names, or function-like expansion remain omitted, as do
+  floating-point, character, string, and pointer macros.
 - Variadic calls with default promotions: narrow integers become C `int`,
   and Haven `float` becomes C `double` in the variadic tail only. Promotion
   leaves an existing `f64` unchanged. Explicit C `double` parameters and
   returns use Haven `f64`.
 
+Pointer arguments and assignments require exact pointee types, including
+integer width and signedness. Callback arguments, assignments, and casts
+require the complete signature to match: parameter and return types, arity,
+and variadic status. Scalar numeric conversions do not adapt pointer contents
+or callback signatures. Use an adapter function with the required signature
+and explicit scalar conversions inside it. Explicit raw-pointer casts remain
+available; casts between incompatible function signatures are rejected.
+Annotate storage passed by reference: use `let mut i32 count = 0;` for a C
+`int*` parameter. An inferred integer binding may have a different width.
+
+Pointee qualifiers are not represented in Haven's raw-pointer types. Taking
+`ref` or casting a pointer does not grant permission to modify C-owned const
+storage. Volatile-qualified global objects are omitted because Haven does not
+emit volatile accesses. Records containing const- or volatile-qualified field
+objects also remain opaque, including qualified typedefs, array elements, and
+constant or volatile pointer objects. Their pointer APIs remain available, but
+field access and dependent by-value APIs are omitted. This does not apply to a
+mutable pointer field merely pointing at qualified storage: pointee qualifiers
+still have the raw-pointer limitation above. Use C accessor functions for
+qualified storage.
+
 The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
 callbacks, narrow scalar returns in both directions, double precision,
-unsigned conversion boundaries, and NaN/signed-zero behavior. Run it without
-the slower ownership/native suites:
+external globals, integer macro types and values, unsigned conversion boundaries,
+and NaN/signed-zero behavior. Run it without the slower ownership/native suites:
 
 ```sh
 cd src
@@ -43,6 +76,24 @@ varies by target; declarations using it are omitted rather than guessed.
 Use an explicit C wrapper converting to/from `double` when that precision is
 adequate.
 
+C enums import as aliases of their compatible native 8-, 16-, 32-, or 64-bit
+integer type after Clang verifies matching size and alignment. This applies to
+scalar calls, callbacks, and fields in ordinary pointer-accessed records.
+Enumerator constants retain their C integer types; a small positive enum may
+have unsigned storage while its constants are signed `int`. Cast a constant
+to the imported enum type when Haven's binary signedness rules require it.
+
+Packed, specially aligned, mode-modified, incomplete, Boolean-backed, and
+unsupported-width enums remain opaque. Conflicting C tag/typedef names also
+remain opaque. Their pointer APIs can be imported, while scalar APIs
+and dependent record layouts are omitted. Clang enum-overflow diagnostics are
+import errors rather than guessed or wrapped values. Use C wrappers exposing
+explicit integer types for these cases.
+
+Rebuild objects exposing C enum types: earlier compilers assumed signed C
+`int`, which can have a different physical ABI and record layout. Enum fields
+remain excluded from the Pair32 aggregate-by-value class below.
+
 Unions, bitfields, flexible-array members, and explicitly packed/aligned
 records cannot be represented as ordinary Haven structs. They remain opaque:
 pointer-taking APIs can be imported, but by-value APIs and field access are
@@ -51,7 +102,8 @@ to records containing unsupported field types.
 
 Ordinary C records can be used through pointers. On Apple AArch64, the exact
 **Pair32** class also supports by-value parameters and returns: two direct
-32-bit C integer fields, with ordinary 8-byte size and 4-byte alignment.
+32-bit unqualified C integer fields, with ordinary 8-byte size and 4-byte
+alignment.
 Signed and unsigned fields may be mixed. Field typedefs, enum fields, nested
 records, vectors, special alignment/packing, and all other shapes remain
 excluded. Other targets still reject all C aggregate-by-value imports.
@@ -80,3 +132,70 @@ managed allocation beyond its explicit lease; use the `unsafe with` rules in
 math and stdio headers, calls `sqrt(double)`, and prints the difference between
 32-bit and 64-bit precision. Build it with `haven examples/ffi/double_math.hv
 -o /tmp/double_math` on macOS; add `--Xl -lm` on Linux.
+
+[`examples/ffi/sqlite.hv`](../examples/ffi/sqlite.hv) opens an in-memory SQLite
+database, binds an integer and an `f64` to a prepared statement, and iterates
+over two result rows containing numbers and text. It uses imported
+`SQLITE_OK`, `SQLITE_ROW`, and `SQLITE_DONE` constants and checks both the
+returned values and completion status. Install SQLite's development headers
+(`sqlite3.h`) and library, then build and run it:
+
+```sh
+haven examples/ffi/sqlite.hv --Xl -lsqlite3 -o /tmp/haven-sqlite
+/tmp/haven-sqlite
+```
+
+Expected output, with exit status zero:
+
+```text
+id=7, value=1.25, text scalars=3
+id=8, value=2.50, text scalars=4
+copied text after finalize: 3 scalars, middle=U+0000
+```
+
+SQLite owns the database and prepared statement; Haven holds raw pointers.
+The example registers `defer` cleanup after each allocation attempt, so ordinary
+returns finalize the statement before closing the database. SQLite accepts
+null pointers in both cleanup calls, including on an allocation failure.
+
+For each row, call `sqlite3_column_text` before `sqlite3_column_bytes`, then
+pass the returned `u8*` and byte count to `rc_str_from_utf8(bytes, count)`.
+The conversion copies exactly that range synchronously; it does not scan for
+a NUL terminator. The first row includes `A`, U+0000, and `é`: four UTF-8
+bytes become three native scalars. The example checks the owned copy after
+advancing the row and finalizing the statement, using length and scalar
+indexing because text `==` compares identity.
+
+SQLite's pointer must remain readable and stable through the conversion call;
+do not save it across `sqlite3_step`, `sqlite3_reset`, or `sqlite3_finalize`.
+The owned result no longer depends on SQLite's storage. A null pointer returns
+`nil` even with a zero count, preserving SQL NULL; a nonnull pointer with a
+zero count produces owned empty text. Malformed or truncated UTF-8, allocation
+failure, and counts above `PTRDIFF_MAX` also return `nil`. Check SQLite's column
+type and error status when those cases need to be distinguished from SQL NULL.
+
+[`examples/ffi/sqlite_callback.hv`](../examples/ffi/sqlite_callback.hv) uses
+`sqlite3_exec` with a callback of type
+`(void*, i32, cstr[1]*, cstr[1]*) -> i32`. The callback reads C-string arrays
+as `values[i][0]`, sums numeric values, and prints text. An RC-owned context
+holds its counters; `unsafe with` exposes the raw context only during each
+synchronous call. SQLite does not retain this context after `sqlite3_exec`
+returns. Callback strings are borrowed and must not be retained after the
+callback returns.
+
+```sh
+haven examples/ffi/sqlite_callback.hv --Xl -lsqlite3 -o /tmp/haven-sqlite-callback
+/tmp/haven-sqlite-callback
+```
+
+The first execution processes both rows. The second callback returns the
+nonzero C `int` value 256 after one row, and the example checks `SQLITE_ABORT`.
+Expected output, with exit status zero:
+
+```text
+number=7 text=hello
+number=8 text=world
+completed: rows=2, total=15
+number=7 text=hello
+cancelled: rows=1, total=7
+```

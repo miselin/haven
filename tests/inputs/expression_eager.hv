@@ -14,7 +14,7 @@ fn plus_one(i32 value) -> i32 = value + 1;
 fn plus_one_braced(i32 value) -> i32 { value + 1 }
 pub fn plus_one_address() -> Function<(i32) -> i32> = plus_one;
 pub impure fn sut() -> i32 {
-    let mut trace = 0;
+    let mut i32 trace = 0;
     if ignored(mark(ref trace, 1)) != 7 || trace != 1 { ret 1; };
     let p = pair(mark(ref trace, 2), mark(ref trace, 3));
     if trace != 123 || p.first != 2 || p.second != 3 { ret 2; };

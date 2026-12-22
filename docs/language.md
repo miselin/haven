@@ -399,6 +399,19 @@ conversion failure; append `_or_abort` for a fixed diagnostic and abort. UTF-8
 decoding rejects malformed, overlong, surrogate and out-of-range sequences;
 encoding rejects embedded U+0000. Encoding conversion is always explicit.
 
+`str_from_utf8`, `rc_str_from_utf8`, and `gc_str_from_utf8`, including their
+`_or_abort` forms, accept either one `cstr` value or owner, or two arguments,
+`(u8* bytes, u64 count)`. The one-argument form reads NUL-terminated C bytes.
+The two-argument form copies exactly `count` bytes synchronously, without
+reading a terminator; embedded zero bytes decode to native U+0000. The caller
+must keep the range readable and stable until the call returns. The owned
+result is independent of the source afterward.
+
+For the bounded form, a nil pointer returns `nil` even when `count` is zero;
+a nonnil pointer with zero count creates owned empty text. Counts greater
+than the target's `PTRDIFF_MAX` and malformed or truncated UTF-8 return `nil`,
+as does allocation failure. The `_or_abort` forms abort on these failures.
+
 `with owner as view` provides scoped immutable text. GC text leases pin both
 header and backing; RC leases retain the owner. Foreign calls require
 `unsafe with`. The compiler rejects obvious view escapes, storing a view in a

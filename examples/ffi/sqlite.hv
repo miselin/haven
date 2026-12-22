@@ -1,0 +1,55 @@
+// Requires the SQLite development headers and library.
+// haven examples/ffi/sqlite.hv --Xl -lsqlite3 -o /tmp/haven-sqlite
+cimport "sqlite3.h";
+cimport "stdio.h";
+
+impure fn read_rows(sqlite3* db) -> rc str* {
+    let mut sqlite3_stmt* stmt = nil;
+    let prepare_status = sqlite3_prepare_v2(db,
+        "select ?1, ?2, cast(x'4100c3a9' as text) union all select ?1 + 1, ?2 * 2, 'next' order by 1",
+        -1, ref stmt, nil);
+    defer sqlite3_finalize(stmt);
+    if prepare_status != SQLITE_OK { ret nil; };
+
+    if sqlite3_bind_int(stmt, 1, 7) != SQLITE_OK { ret nil; };
+    if sqlite3_bind_double(stmt, 2, 1.25) != SQLITE_OK { ret nil; };
+
+    let mut rc str* first_text = nil;
+    let mut i32 expected_id = 7;
+    let mut f64 expected_value = 1.25;
+    let mut i32 status = sqlite3_step(stmt);
+    while status == SQLITE_ROW {
+        let i32 id = sqlite3_column_int(stmt, 0);
+        let f64 value = sqlite3_column_double(stmt, 1);
+        if id != expected_id || value != expected_value { ret nil; };
+        let bytes = sqlite3_column_text(stmt, 2);
+        let byte_count = sqlite3_column_bytes(stmt, 2);
+        // Copy while SQLite's row bytes are valid, before the next step.
+        let text = rc_str_from_utf8(bytes, as<u64>(byte_count));
+        if text == nil { ret nil; };
+        if id == 7 { first_text = text; };
+        if id == 8 && (length(text) != 4 || text[0] != 110 || text[1] != 101 ||
+            text[2] != 120 || text[3] != 116) { ret nil; };
+        printf("id=%d, value=%.2f, text scalars=%d\n", id, value, as<i32>(length(text)));
+        expected_id = expected_id + 1;
+        expected_value = expected_value * 2.0;
+        status = sqlite3_step(stmt);
+    };
+    if status != SQLITE_DONE || expected_id != 9 { ret nil; };
+    first_text
+}
+
+pub impure fn main() -> i32 {
+    let mut sqlite3* db = nil;
+    let open_status = sqlite3_open(":memory:", ref db);
+    defer sqlite3_close(db);
+    if open_status != SQLITE_OK { ret 1; };
+
+    let copied = read_rows(db);
+    // The first row has been advanced past and its statement finalized.
+    if copied == nil || length(copied) != 3 { ret 2; };
+    if copied[0] != 65 || copied[1] != 0 || copied[2] != 233 { ret 3; };
+    printf("copied text after finalize: %d scalars, middle=U+%04X\n",
+        as<i32>(length(copied)), copied[1]);
+    0
+}

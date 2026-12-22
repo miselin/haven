@@ -36,7 +36,7 @@ int check_args(int marker, ...) {
 int main(void) { return sut(); }
 |}
 
-let run_native ?header ~name ~source ~harness () =
+let run_native ?header ?(compiler = "cc") ~name ~source ~harness () =
   with_temp_dir ("haven-ffi-" ^ name) (fun temp ->
       let hv = Filename.concat temp "sut.hv" in
       let c = Filename.concat temp "harness.c" in
@@ -53,7 +53,7 @@ let run_native ?header ~name ~source ~harness () =
             opt.opt_level;
           Test_rc.require_success
             (name ^ " link " ^ opt.label)
-            (Test_rc.run_command_capture ~prog:"cc"
+            (Test_rc.run_command_capture ~prog:compiler
                ~args:
                  ([ c; obj; runtime; "-o"; exe ]
                  @
@@ -76,20 +76,164 @@ let run_variadic () =
   run_native ~name:"variadic" ~source:variadic_source ~harness:variadic_harness
     ()
 
+let macro_header =
+  {|
+#define FFI_NEG (-17)
+#define FFI_UNSIGNED 0xffffffffU
+#define FFI_LONG 2147483648L
+#define FFI_ULL 0xffffffffffffffffULL
+#define FFI_MIN (-9223372036854775807LL - 1)
+#define FFI_BOUNDARY (-4611686018427387904LL)
+#define FFI_ALIAS FFI_FLAGS
+#define FFI_FLAGS (FFI_UNSIGNED & (3U << 8))
+#define __FFI_BASE 012
+#define FFI_INTERNAL (__FFI_BASE + 1)
+#define FFI_REDEFINED 1
+#undef FFI_REDEFINED
+#define FFI_REDEFINED 23
+#define FFI_REMOVED 42
+#undef FFI_REMOVED
+#define FFI_STRING "text"
+#define FFI_FLOAT 1e3
+#define FFI_POINTER ((void (*)(void))-1)
+#define FFI_FUNCTION(x) ((x) + 1)
+#define FFI_CALL FFI_FUNCTION(4)
+#define FFI_CYCLE_A FFI_CYCLE_B
+#define FFI_CYCLE_B FFI_CYCLE_A
+#define FFI_CONTEXT __LINE__
+#define FFI_DIVZERO (1 / 0)
+#define FFI_BAD_SHIFT (1 << 40)
+#define match 7
+#define u32 32
+#define fvec2 2
+#define mat2x2 4
+#define _ 0
+#define new 1
+int check_constants(int neg, unsigned int flags, long wide,
+                    unsigned long long maximum, long long minimum, long long boundary,
+                    int redefined, int internal);
+|}
+
+let run_macros () =
+  with_temp_dir "haven-ffi-macro-import" (fun temp ->
+      write_file (Filename.concat temp "api.h") macro_header;
+      let path = Filename.concat temp "sut.hv" in
+      write_file path "cimport \"api.h\";";
+      let pipeline = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_no_diagnostics "macro imports typing" pipeline.typing.diagnostics;
+      let constants =
+        List.filter_map
+          (fun (decl : Core.top_decl) ->
+            match decl.value with
+            | Core.VDecl var -> Some (var.value.name.value, var.value.ty)
+            | _ -> None)
+          pipeline.core.program.value.decls
+      in
+      List.iter
+        (fun name ->
+          assert_true
+            ("unsupported macro imported: " ^ name)
+            (not (List.mem_assoc name constants)))
+        [
+          "FFI_REMOVED";
+          "FFI_STRING";
+          "FFI_FLOAT";
+          "FFI_POINTER";
+          "FFI_FUNCTION";
+          "FFI_CALL";
+          "FFI_CYCLE_A";
+          "FFI_CYCLE_B";
+          "FFI_CONTEXT";
+          "FFI_DIVZERO";
+          "FFI_BAD_SHIFT";
+          "__FFI_BASE";
+          "_LP64";
+          "match";
+          "u32";
+          "fvec2";
+          "mat2x2";
+          "_";
+          "new";
+        ];
+      List.iter
+        (fun (name, signedness, bits) ->
+          match List.assoc_opt name constants with
+          | Some { value = Core.NumericType numeric; _ } ->
+              assert_true
+                ("macro integer type: " ^ name)
+                (numeric.signedness = signedness && numeric.bits = bits)
+          | _ -> failwith ("missing integer macro: " ^ name))
+        [
+          ("FFI_NEG", Haven.Token.Signed, 32);
+          ("FFI_UNSIGNED", Haven.Token.Unsigned, 32);
+          ("FFI_ALIAS", Haven.Token.Unsigned, 32);
+          ("FFI_ULL", Haven.Token.Unsigned, 64);
+          ("FFI_MIN", Haven.Token.Signed, 64);
+        ]);
+  run_native ~header:macro_header ~name:"macros"
+    ~source:
+      {|
+cimport "api.h";
+pub impure fn sut() -> i32 {
+  if FFI_UNSIGNED / 2 != 2147483647 { ret 1; };
+  check_constants(FFI_NEG, FFI_ALIAS, FFI_LONG, FFI_ULL, FFI_MIN, FFI_BOUNDARY,
+                  FFI_REDEFINED, FFI_INTERNAL)
+}
+|}
+    ~harness:
+      {|
+#include "api.h"
+extern int sut(void);
+int check_constants(int neg, unsigned int flags, long wide,
+                    unsigned long long maximum, long long minimum, long long boundary,
+                    int redefined, int internal) {
+  return neg != FFI_NEG || flags != FFI_FLAGS || wide != FFI_LONG
+      || maximum != FFI_ULL || minimum != FFI_MIN || boundary != FFI_BOUNDARY
+      || redefined != FFI_REDEFINED || internal != FFI_INTERNAL;
+}
+int main(void) { return sut(); }
+|}
+    ()
+
 let pointer_header =
   {|
 typedef int (*Transform)(int);
 int get_value(int **out);
 unsigned char *get_bytes(void);
 int apply(Transform transform, int value);
+typedef int (*Visit)(void *context, int columns, char **values, char **names);
+int visit_rows(Visit callback, void *context);
 typedef struct { unsigned char tag; int value; float fraction; } Sample;
 int check_sample(Sample *sample);
+extern const int frozen_global;
+typedef const int ReadonlyInt;
+extern ReadonlyInt aliased_global;
+extern const int frozen_values[2];
+extern const Sample frozen_sample;
+extern int counter_global;
+extern const char *borrowed_global;
+extern char *const fixed_global;
 |}
 
 let pointer_source =
   {|
 cimport "api.h";
 fn twice(i32 x) -> i32 { x * 2 }
+fn wide(i64 x) -> i64 { x }
+fn adapter(i32 x) -> i32 { as<i32>(wide(x)) }
+type Context = struct { i32 rows; i32 total; };
+impure fn receive(void* opaque, i32 columns, cstr[1]* values, cstr[1]* names) -> i32 {
+  let mut Context* context = as<Context*>(opaque);
+  if columns != 2 || names[0][0][0] != 110 { ret 1; };
+  let cstr number = values[0][0];
+  if number == nil { ret 2; };
+  if context->rows == 0 && values[1][0] == nil { ret 3; };
+  if context->rows == 1 && values[1][0] != nil { ret 4; };
+  context->total = context->total + as<i32>(number[0]) - 48;
+  context->rows = context->rows + 1;
+  if context->rows == 2 { ret 256; };
+  0
+}
 pub impure fn sut() -> i32 {
   let mut i32* value = nil;
   if get_value(ref value) != 0 { ret 1; };
@@ -97,9 +241,21 @@ pub impure fn sut() -> i32 {
   let u8* bytes = get_bytes();
   if bytes[0] != 251 { ret 3; };
   if apply(twice, 21) != 42 { ret 4; };
+  if apply(adapter, 256) != 256 { ret 7; };
+  let context = rc new! Context;
+  unsafe with context as raw {
+    if visit_rows(receive, as<void*>(raw)) != 0 { ret 8; };
+  };
+  if context->rows != 2 || context->total != 15 { ret 9; };
   let mut Sample sample = { 251, 42, 1.25 };
   if check_sample(ref sample) != 0 { ret 5; };
   if sample.value != 73 { ret 6; };
+  if frozen_global != 42 || aliased_global != -117 { ret 10; };
+  if frozen_values[0] != 7 || frozen_values[1] != 251 { ret 11; };
+  if fixed_global[0] != 102 { ret 12; };
+  if frozen_sample.tag != 251 || frozen_sample.value != 73 { ret 13; };
+  counter_global = frozen_global;
+  borrowed_global = fixed_global;
   0
 }
 |}
@@ -107,16 +263,184 @@ pub impure fn sut() -> i32 {
 let pointer_harness =
   {|
 #include "api.h"
+#include <stddef.h>
 extern int sut(void);
+const int frozen_global = 42;
+ReadonlyInt aliased_global = -117;
+const int frozen_values[2] = { 7, 251 };
+const Sample frozen_sample = { 251, 73, 1.25f };
+int counter_global = 0;
+const char *borrowed_global = "borrowed";
+char *const fixed_global = "fixed";
 int get_value(int **out) { static int value = 1234; *out = &value; return 0; }
 unsigned char *get_bytes(void) { static unsigned char value[] = {251, 0}; return value; }
 int apply(Transform transform, int value) { return transform(value); }
+int visit_rows(Visit callback, void *context) {
+  char *names[] = {"number", "text"};
+  char *first[] = {"7", "present"};
+  char *second[] = {"8", NULL};
+  if (callback(context, 2, first, names) != 0) return 1;
+  return callback(context, 2, second, names) != 256;
+}
 int check_sample(Sample *sample) {
   if (sample->tag != 251 || sample->value != 42 || sample->fraction != 1.25f) return 1;
   sample->value = 73;
   return 0;
 }
-int main(void) { return sut(); }
+int main(void) {
+  int result = sut();
+  return result ? result : counter_global != 42 || borrowed_global != fixed_global;
+}
+|}
+
+let enum_header =
+  {|
+typedef enum { SmallZero, SmallOne, SmallExplicit = 7, SmallNext } Small;
+typedef enum {
+  WideBase = 0xffffffffU, WideNext, WideMax = 0xffffffffffffffffULL
+} Wide;
+typedef Wide WideAlias;
+typedef enum SignedWide {
+  SignedMinimum = (-9223372036854775807LL - 1), SignedNext,
+  SignedPositive = 0x100000001LL
+} SignedWide;
+typedef enum SignedByte : signed char { ByteNegative = -117 } SignedByte;
+typedef enum UnsignedByte : unsigned char { BytePositive = 251 } UnsignedByte;
+typedef enum SignedShort : short { ShortNegative = -31001 } SignedShort;
+typedef enum UnsignedShort : unsigned short { ShortPositive = 65001 } UnsignedShort;
+typedef WideAlias (*WideCallback)(WideAlias);
+typedef SignedWide (*SignedCallback)(SignedWide);
+WideAlias enum_wide(WideAlias value);
+SignedWide enum_signed(SignedWide value);
+SignedByte enum_signed_byte(SignedByte value);
+UnsignedByte enum_unsigned_byte(UnsignedByte value);
+SignedShort enum_signed_short(SignedShort value);
+UnsignedShort enum_unsigned_short(UnsignedShort value);
+WideAlias apply_wide(WideCallback callback, WideAlias value);
+SignedWide apply_signed(SignedCallback callback, SignedWide value);
+typedef struct {
+  unsigned char tag;
+  WideAlias wide;
+  SignedWide signed_value;
+  Small small;
+  UnsignedByte byte;
+  SignedShort tail;
+} EnumRecord;
+EnumRecord *make_enum_record(void);
+int check_enum_record(EnumRecord *record, unsigned long long haven_size);
+void release_enum_record(EnumRecord *record);
+|}
+
+let enum_source =
+  {|
+cimport "api.h";
+pub fn haven_wide(WideAlias value) -> WideAlias {
+  if value == WideMax { WideNext } else { value }
+}
+pub fn haven_signed(SignedWide value) -> SignedWide {
+  if value == SignedMinimum { SignedPositive } else { value }
+}
+pub fn haven_signed_byte(SignedByte value) -> SignedByte { value }
+pub fn haven_unsigned_byte(UnsignedByte value) -> UnsignedByte { value }
+pub fn haven_signed_short(SignedShort value) -> SignedShort { value }
+pub fn haven_unsigned_short(UnsignedShort value) -> UnsignedShort { value }
+pub impure fn relay_wide(WideCallback callback, WideAlias value) -> WideAlias {
+  callback(value)
+}
+pub impure fn relay_signed(SignedCallback callback, SignedWide value) -> SignedWide {
+  callback(value)
+}
+pub impure fn sut() -> i32 {
+  if SmallZero != 0 || SmallOne != 1 || SmallNext != 8 { ret 1; };
+  if WideBase != 4294967295 || WideNext != 4294967296 ||
+      WideMax != as<u64>(-1) { ret 2; };
+  let i64 minimum = as<i64>(as<u64>(1) << 63);
+  if SignedMinimum != minimum || SignedNext != minimum + 1 ||
+      SignedPositive != 4294967297 { ret 3; };
+  if enum_wide(WideMax) != WideMax || enum_wide(WideNext) != WideNext { ret 4; };
+  if enum_signed(SignedMinimum) != SignedMinimum ||
+      enum_signed(SignedPositive) != SignedPositive { ret 5; };
+  if enum_signed_byte(ByteNegative) != -117 ||
+      enum_unsigned_byte(BytePositive) != 251 ||
+      enum_signed_short(ShortNegative) != -31001 ||
+      enum_unsigned_short(ShortPositive) != 65001 { ret 6; };
+  if apply_wide(haven_wide, WideMax) != WideNext ||
+      apply_signed(haven_signed, SignedMinimum) != SignedPositive { ret 7; };
+  let record = make_enum_record();
+  if record == nil { ret 8; };
+  defer release_enum_record(record);
+  if record->tag != 251 || record->wide != WideMax ||
+      record->signed_value != SignedMinimum || record->small != as<Small>(SmallNext) ||
+      record->byte != BytePositive || record->tail != ShortNegative { ret 9; };
+  record->tag = 17;
+  record->wide = WideNext;
+  record->signed_value = SignedPositive;
+  record->small = SmallOne;
+  record->byte = 7;
+  record->tail = -7;
+  if check_enum_record(record, size<EnumRecord>) != 0 { ret 10; };
+  0
+}
+|}
+
+let enum_harness =
+  {|
+#include "api.h"
+#include <stdlib.h>
+extern int sut(void);
+extern WideAlias haven_wide(WideAlias);
+extern SignedWide haven_signed(SignedWide);
+extern SignedByte haven_signed_byte(SignedByte);
+extern UnsignedByte haven_unsigned_byte(UnsignedByte);
+extern SignedShort haven_signed_short(SignedShort);
+extern UnsignedShort haven_unsigned_short(UnsignedShort);
+extern WideAlias relay_wide(WideCallback, WideAlias);
+extern SignedWide relay_signed(SignedCallback, SignedWide);
+static int live_records;
+WideAlias enum_wide(WideAlias value) { return value; }
+SignedWide enum_signed(SignedWide value) { return value; }
+SignedByte enum_signed_byte(SignedByte value) { return value; }
+UnsignedByte enum_unsigned_byte(UnsignedByte value) { return value; }
+SignedShort enum_signed_short(SignedShort value) { return value; }
+UnsignedShort enum_unsigned_short(UnsignedShort value) { return value; }
+WideAlias apply_wide(WideCallback callback, WideAlias value) { return callback(value); }
+SignedWide apply_signed(SignedCallback callback, SignedWide value) { return callback(value); }
+static WideAlias c_wide(WideAlias value) {
+  return value == WideMax ? WideNext : WideBase;
+}
+static SignedWide c_signed(SignedWide value) {
+  return value == SignedMinimum ? SignedNext : SignedPositive;
+}
+EnumRecord *make_enum_record(void) {
+  EnumRecord *record = calloc(1, sizeof(*record));
+  if (record) {
+    ++live_records;
+    record->tag = 251; record->wide = WideMax;
+    record->signed_value = SignedMinimum; record->small = SmallNext;
+    record->byte = BytePositive; record->tail = ShortNegative;
+  }
+  return record;
+}
+int check_enum_record(EnumRecord *record, unsigned long long haven_size) {
+  return haven_size != sizeof(*record) || record->tag != 17 ||
+    record->wide != WideNext || record->signed_value != SignedPositive ||
+    record->small != SmallOne || record->byte != 7 || record->tail != -7;
+}
+void release_enum_record(EnumRecord *record) {
+  if (record) { --live_records; free(record); }
+}
+int main(void) {
+  if (haven_wide(WideMax) != WideNext ||
+      haven_signed(SignedMinimum) != SignedPositive) return 20;
+  if (relay_wide(c_wide, WideMax) != WideNext ||
+      relay_signed(c_signed, SignedMinimum) != SignedNext) return 21;
+  if (haven_signed_byte(ByteNegative) != -117 ||
+      haven_unsigned_byte(BytePositive) != 251 ||
+      haven_signed_short(ShortNegative) != -31001 ||
+      haven_unsigned_short(ShortPositive) != 65001) return 22;
+  int result = sut();
+  return live_records ? 23 : result;
+}
 |}
 
 let unsupported_layouts () =
@@ -437,6 +761,9 @@ pub fn narrow(f64 x) -> float { as<float>(x) }
        ]);
   run_native ~name:"narrow" ~source:narrow_source ~harness:narrow_harness ();
   run_variadic ();
+  run_macros ();
   run_native ~header:pointer_header ~name:"pointers" ~source:pointer_source
     ~harness:pointer_harness ();
+  run_native ~compiler:"clang" ~header:enum_header ~name:"enums"
+    ~source:enum_source ~harness:enum_harness ();
   unsupported_layouts ()

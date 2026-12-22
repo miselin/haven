@@ -31,7 +31,7 @@ pub impure fn sut() -> i32 {
     iter each index of 2:0:-1 { range_total = range_total + index; };
     if range_total != 3 || in != 7 { ret 4; };
     // Retain the legacy end, step, start evaluation order, each exactly once.
-    let mut order = 0;
+    let mut i32 order = 0;
     range_total = 0;
     iter each i of bound(ref order, 1, 2):bound(ref order, 2, 4):bound(ref order, 3, 1) {
         range_total = range_total + i;

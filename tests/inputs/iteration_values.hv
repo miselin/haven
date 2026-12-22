@@ -1,7 +1,7 @@
 // Source is evaluated once and copied, including row values and empty arrays.
 impure fn source(i32* calls) -> fvec3 = { calls := load calls + 1; Vec<1.0, 2.0, 3.0> };
 pub impure fn sut() -> i32 {
-    let mut calls = 0;
+    let mut i32 calls = 0;
     let mut order = 0;
     iter each value of source(ref calls) indexed by index {
         order = order * 10 + as<i32>(value);

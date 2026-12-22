@@ -2440,14 +2440,23 @@ and emit_collection_call t (_expr : Core.expression) name (call : Core.call) =
   | Some (kind, abort, encoding) ->
       let input = emit_text_source t first value in
       let result =
-        memory_call t "__haven_text_new" (ptr_type t)
-          [|
-            input;
-            const_i32 t (if encoding = 1 then 1 else 0);
-            const_i32 t (if encoding = 2 then 1 else 0);
-            const_i32 t encoding;
-            const_i32 t (collection_kind kind);
-          |]
+        match values with
+        | [ _; (count_ty, count) ] when encoding = 1 ->
+            memory_call t "__haven_str_from_utf8_bytes" (ptr_type t)
+              [|
+                input;
+                emit_cast t count count_ty (Analysis.ResolvedInt (Unsigned, 64));
+                const_i32 t (collection_kind kind);
+              |]
+        | _ ->
+            memory_call t "__haven_text_new" (ptr_type t)
+              [|
+                input;
+                const_i32 t (if encoding = 1 then 1 else 0);
+                const_i32 t (if encoding = 2 then 1 else 0);
+                const_i32 t encoding;
+                const_i32 t (collection_kind kind);
+              |]
       in
       end_text_source t first value;
       List.iter
