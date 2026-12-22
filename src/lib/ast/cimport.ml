@@ -50,6 +50,7 @@ type c_decl =
     }
   | CVarDecl of { name : string; ty : c_type; is_const : bool }
   | CConstDecl of { name : string; ty : c_type; value : string }
+  | CStaticConstDecl of { name : string; ty : c_type; value : string }
 
 type result = { decls : Cst.top_decl list; diagnostics : diagnostic list }
 
@@ -725,11 +726,13 @@ let rec collect_named_types acc = function
 
 let decl_defined_names = function
   | CTypeForward name | CTypeStruct (name, _) | CTypeAlias (name, _) -> [ name ]
-  | CFunctionDecl _ | CVarDecl _ | CConstDecl _ -> []
+  | CFunctionDecl _ | CVarDecl _ | CConstDecl _ | CStaticConstDecl _ -> []
 
 let decl_value_defined_names = function
   | CTypeStruct (name, _) | CTypeAlias (name, _) -> [ name ]
-  | CTypeForward _ | CFunctionDecl _ | CVarDecl _ | CConstDecl _ -> []
+  | CTypeForward _ | CFunctionDecl _ | CVarDecl _ | CConstDecl _
+  | CStaticConstDecl _ ->
+      []
 
 let decl_referenced_names = function
   | CTypeForward _ -> []
@@ -742,7 +745,8 @@ let decl_referenced_names = function
         (collect_named_types [] return_type)
         params
   | CVarDecl { ty; _ } -> collect_named_types [] ty
-  | CConstDecl { ty; _ } -> collect_named_types [] ty
+  | CConstDecl { ty; _ } | CStaticConstDecl { ty; _ } ->
+      collect_named_types [] ty
 
 let rec collect_value_named_types acc ?(behind_pointer = false) = function
   | CVoid | CInt _ | CFloat | CDouble | CString | CUnsupported _ -> acc
@@ -768,7 +772,8 @@ let decl_value_referenced_names = function
         (collect_value_named_types [] return_type)
         params
   | CVarDecl { ty; _ } -> collect_value_named_types [] ty
-  | CConstDecl { ty; _ } -> collect_value_named_types [] ty
+  | CConstDecl { ty; _ } | CStaticConstDecl { ty; _ } ->
+      collect_value_named_types [] ty
 
 let escape_string text =
   let buf = Buffer.create (String.length text) in
@@ -814,6 +819,8 @@ let render_decl = function
         (c_type_to_haven ty) name
   | CConstDecl { name; ty; value } ->
       Printf.sprintf "pub data %s %s = %s;" (c_type_to_haven ty) name value
+  | CStaticConstDecl { name; ty; value } ->
+      Printf.sprintf "data %s %s = %s;" (c_type_to_haven ty) name value
 
 let integer_value_source ty value =
   let magnitude = remove_prefix "-" value in
@@ -846,6 +853,84 @@ let has_layout_attributes json =
       List.mem (node_kind child)
         [ "PackedAttr"; "AlignedAttr"; "MaxFieldAlignmentAttr"; "ModeAttr" ])
     (yojson_list "inner" json)
+
+let rec object_is_static node_by_id json =
+  yojson_string_opt "storageClass" json = Some "static"
+  || Option.fold ~none:false
+       ~some:(object_is_static node_by_id)
+       (Option.bind
+          (yojson_string_opt "previousDecl" json)
+          (Hashtbl.find_opt node_by_id))
+
+let static_integer_array_source target_info ty json =
+  let rec literal node =
+    match (node_kind node, yojson_list "inner" node) with
+    | "IntegerLiteral", [] -> yojson_string_opt "value" node
+    | ("ParenExpr" | "ImplicitCastExpr"), [ child ] -> literal child
+    | "UnaryOperator", [ child ] -> (
+        match yojson_string_opt "opcode" node with
+        | Some "+" -> literal child
+        | Some "-" -> (
+            match
+              parse_c_type target_info
+                (Option.value ~default:"" (qual_type child))
+            with
+            | CInt (Haven_token.Token.Signed, _) ->
+                Option.map
+                  (fun value ->
+                    if starts_with ~prefix:"-" value then
+                      remove_prefix "-" value
+                    else if String.equal value "0" then value
+                    else "-" ^ value)
+                  (literal child)
+            | _ -> None)
+        | _ -> None)
+    | _ -> None
+  in
+  let representable sign bits value =
+    match sign with
+    | Haven_token.Token.Signed -> (
+        match Int64.of_string_opt value with
+        | Some _ when bits = 64 -> true
+        | Some number when bits > 0 && bits < 64 ->
+            let bound = Int64.shift_left 1L (bits - 1) in
+            number >= Int64.neg bound && number < bound
+        | _ -> false)
+    | Haven_token.Token.Unsigned -> (
+        (not (starts_with ~prefix:"-" value))
+        &&
+        match Int64.of_string_opt ("0u" ^ value) with
+        | Some _ when bits = 64 -> true
+        | Some number when bits > 0 && bits < 64 ->
+            number >= 0L && number < Int64.shift_left 1L bits
+        | _ -> false)
+  in
+  let children =
+    List.filter
+      (fun child -> node_kind child <> "FullComment")
+      (yojson_list "inner" json)
+  in
+  match (ty, children) with
+  | CArray ((CInt (sign, bits) as element), count), [ init ]
+    when count > 0
+         && node_kind init = "InitListExpr"
+         && yojson_list "array_filler" init = [] ->
+      let entries = yojson_list "inner" init in
+      if List.length entries <> count then None
+      else
+        let values =
+          List.map
+            (fun entry ->
+              Option.bind (literal entry) (fun value ->
+                  if representable sign bits value then
+                    integer_value_source element value
+                  else None))
+            entries
+        in
+        if List.for_all Option.is_some values then
+          Some ("{ " ^ String.concat ", " (List.map Option.get values) ^ " }")
+        else None
+  | _ -> None
 
 let field_decls target_info node_by_id fields =
   let rec loop acc = function
@@ -997,7 +1082,20 @@ let decls_of_node target_info node_by_id enum_infos blocked_enums json =
             then []
             else
               let ty = parse_c_type target_info ty_text in
-              if is_renderable_type ty then
+              if object_is_static node_by_id json then
+                (* Header-local objects have no external symbol. Only copy
+                   literal integer tables whose values and layout we can retain. *)
+                if
+                  object_has_qualifier node_by_id "const" json
+                  && (not (has_layout_attributes json))
+                  && yojson_member_opt "tls" json = None
+                then
+                  Option.to_list
+                    (Option.map
+                       (fun value -> CStaticConstDecl { name; ty; value })
+                       (static_integer_array_source target_info ty json))
+                else []
+              else if is_renderable_type ty then
                 [
                   CVarDecl
                     {
@@ -1238,7 +1336,10 @@ let prune_unsupported_function_abis ~allow_aggregates ~scalar_aliases
       | CFunctionDecl { params; return_type; _ } ->
           abi_value [] return_type
           && List.for_all (fun (_, ty) -> abi_value [] ty) params
-      | CTypeAlias (_, ty) | CVarDecl { ty; _ } | CConstDecl { ty; _ } ->
+      | CTypeAlias (_, ty)
+      | CVarDecl { ty; _ }
+      | CConstDecl { ty; _ }
+      | CStaticConstDecl { ty; _ } ->
           callbacks_supported ty
       | CTypeStruct (_, fields) ->
           List.for_all (fun (_, ty) -> callbacks_supported ty) fields
@@ -1778,7 +1879,8 @@ let constant_macro_decls target_info ~type_names ~enum_names ~include_flags
                 [ name ]
             | CFunctionDecl { name; _ }
             | CVarDecl { name; _ }
-            | CConstDecl { name; _ } ->
+            | CConstDecl { name; _ }
+            | CStaticConstDecl { name; _ } ->
                 [ name ])
           decls
       in
@@ -1994,6 +2096,8 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                           | CFunctionDecl { name; _ } -> "fn:" ^ name
                           | CVarDecl { name; _ } -> "var:" ^ name
                           | CConstDecl { name; _ } -> "const:" ^ name
+                          | CStaticConstDecl { name; _ } ->
+                              "static-const:" ^ name
                         in
                         remember key index decl)
                       (decls_of_node target_info node_by_id enum_infos

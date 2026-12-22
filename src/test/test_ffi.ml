@@ -83,6 +83,142 @@ let run_variadic () =
   run_native ~name:"variadic" ~source:variadic_source ~harness:variadic_harness
     ()
 
+let run_static_tables () =
+  with_temp_dir "haven-ffi-static-tables" (fun temp ->
+      write_file
+        (Filename.concat temp "api.h")
+        {|
+/** Pixel-format lookup, like the tables in turbojpeg.h. */
+static const int table[4] = {3, -1, (+4), 0};
+extern const int table[4];
+static const int ordered[3] = {[2] = 7, [0] = 4, [1] = -1};
+static const signed char bytes[2] = {-117, 127};
+static const long long signed_wide[2] = {-9223372036854775807LL, 9223372036854775807LL};
+static const unsigned long long unsigned_wide[2] = {0, 18446744073709551615ULL};
+extern const int external_table[2];
+int check_tables(const int *, const signed char *, const long long *,
+                 const unsigned long long *);
+static int mutable_table[2] = {1, 2};
+extern int mutable_table[2];
+static const int partial[3] = {1};
+static const int designated[3] = {[1] = 7};
+static const int expression[2] = {1 + 2, ~0};
+static const unsigned char overflow[2] = {255, 256};
+static const unsigned int wrapping[2] = {-1U, 1U};
+static const int scalar = 7;
+static const double floating[2] = {1.0, 2.0};
+static const int matrix[1][2] = {{1, 2}};
+static const int *const pointers[1] = {table};
+static const int aligned[2] __attribute__((aligned(32))) = {1, 2};
+static _Thread_local const int tls_table[2] = {1, 2};
+static const volatile int observed[2] = {1, 2};
+typedef int Pair[2];
+static const Pair aliased = {1, 2};
+|};
+      let hv = Filename.concat temp "sut.hv" in
+      let source name =
+        Printf.sprintf
+          {|
+cimport "api.h";
+pub impure fn %s(i32 index) -> i32 {
+  if check_tables(ref table[0], ref bytes[0], ref signed_wide[0],
+                  ref unsigned_wide[0]) != 0 { ret 100; };
+  table[index] + ordered[index %% 3] + external_table[index %% 2]
+}
+|}
+          name
+      in
+      write_file hv (source "sut");
+      let pipeline = Analysis.Pipeline.run_cst (Haven.Parser.parse_file hv) in
+      assert_no_diagnostics "static table typing" pipeline.typing.diagnostics;
+      assert_no_diagnostics "static table semantics"
+        pipeline.semantic.diagnostics;
+      let globals =
+        List.filter_map
+          (fun (decl : Core.top_decl) ->
+            match decl.value with
+            | Core.VDecl var -> Some var.value.name.value
+            | _ -> None)
+          pipeline.core.program.value.decls
+      in
+      List.iter
+        (fun name ->
+          assert_true
+            ("unsupported static object imported: " ^ name)
+            (not (List.mem name globals)))
+        [
+          "mutable_table";
+          "partial";
+          "designated";
+          "expression";
+          "overflow";
+          "wrapping";
+          "scalar";
+          "floating";
+          "matrix";
+          "pointers";
+          "aligned";
+          "tls_table";
+          "observed";
+          "aliased";
+        ];
+      let ir = Haven.Ast.Llvm_ir.emit_ir_string pipeline in
+      assert_true "header table has private immutable storage"
+        (string_contains ir "@table = internal constant [4 x i32]");
+      write_file hv
+        "cimport \"api.h\"; pub impure fn rejected() -> void { table[0] = 7; }";
+      let rejected = Analysis.Pipeline.run_cst (Haven.Parser.parse_file hv) in
+      assert_diagnostic_category "static table assignment category"
+        Analysis.Semantic rejected.semantic.diagnostics;
+      assert_any_diagnostic_message_contains "static table assignment wording"
+        "assignment to immutable binding table" rejected.semantic.diagnostics;
+      write_file hv (source "sut");
+      let peer = Filename.concat temp "peer.hv" in
+      write_file peer (source "peer");
+      let c = Filename.concat temp "harness.c" in
+      write_file c
+        {|
+#include "api.h"
+const int external_table[2] = {7, 251};
+int check_tables(const int *a, const signed char *b, const long long *s,
+                 const unsigned long long *u) {
+  for (int i = 0; i < 4; i++) if (a[i] != table[i]) return 1;
+  for (int i = 0; i < 2; i++)
+    if (b[i] != bytes[i] || s[i] != signed_wide[i] || u[i] != unsigned_wide[i]) return 2;
+  return 0;
+}
+extern int sut(int), peer(int);
+int main(void) {
+  for (int i = 0; i < 4; i++)
+    if (sut(i) != table[i] + ordered[i % 3] + external_table[i % 2] || peer(i) != sut(i)) return 1;
+  return 0;
+}
+|};
+      let obj = Filename.concat temp "sut.o" in
+      let peer_obj = Filename.concat temp "peer.o" in
+      let runtime = Filename.concat temp "memory.c" in
+      write_file runtime Haven.Ast.Memory_runtime.source;
+      let exe = Filename.concat temp "sut" in
+      List.iter
+        (fun (opt : Test_rc.opt_case) ->
+          Test_rc.compile_case_to_object ~source:hv ~output_path:obj
+            opt.opt_level;
+          Test_rc.compile_case_to_object ~source:peer ~output_path:peer_obj
+            opt.opt_level;
+          Test_rc.require_success
+            ("static tables link " ^ opt.label)
+            (Test_rc.run_command_capture ~prog:"clang"
+               ~args:
+                 ([ c; obj; peer_obj; runtime; "-o"; exe ]
+                 @
+                 if Haven.Ast.Platform_defaults_common.is_linux_host () then
+                   [ "-no-pie"; "-lm" ]
+                 else []));
+          Test_rc.require_success
+            ("static tables run " ^ opt.label)
+            (Test_rc.run_command_capture ~prog:exe ~args:[]))
+        Test_rc.opt_cases)
+
 let macro_header =
   {|
 #include <stdint.h>
@@ -1364,6 +1500,7 @@ pub fn narrow(f64 x) -> float { as<float>(x) }
        ]);
   run_native ~name:"narrow" ~source:narrow_source ~harness:narrow_harness ();
   run_variadic ();
+  run_static_tables ();
   run_macros ();
   run_clocks ();
   run_native ~header:pointer_header ~name:"pointers" ~source:pointer_source
