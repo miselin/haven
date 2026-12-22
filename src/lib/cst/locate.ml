@@ -222,7 +222,9 @@ and walk_expression predicate acc expr =
   | With w ->
       let acc =
         List.fold_left
-          (fun acc (source, _) -> walk_expression predicate acc source)
+          (fun acc (source, ty, _) ->
+            let acc = walk_expression predicate acc source in
+            Option.fold ~none:acc ~some:(walk_haven_type predicate acc) ty)
           acc w.value.leases
       in
       walk_block predicate acc w.value.body

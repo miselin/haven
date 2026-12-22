@@ -29,8 +29,8 @@ pub impure fn main() -> i32 {
     if context == nil { ret 2; };
     let cstr query = "select 7 as number, 'hello' as text union all select 8, 'world' order by number";
     let mut i32 status = SQLITE_OK;
-    unsafe with context as raw {
-        status = sqlite3_exec(db, query, row, as<void*>(raw), nil);
+    unsafe with context as void* raw {
+        status = sqlite3_exec(db, query, row, raw, nil);
     };
     if status != SQLITE_OK || context->rows != 2 || context->total != 15 { ret 3; };
     printf("completed: rows=%d, total=%d\n", context->rows, context->total);
@@ -38,8 +38,8 @@ pub impure fn main() -> i32 {
     context->rows = 0;
     context->total = 0;
     context->stop_after = 1;
-    unsafe with context as raw {
-        status = sqlite3_exec(db, query, row, as<void*>(raw), nil);
+    unsafe with context as void* raw {
+        status = sqlite3_exec(db, query, row, raw, nil);
     };
     if status != SQLITE_ABORT || context->rows != 1 || context->total != 7 { ret 4; };
     printf("cancelled: rows=%d, total=%d\n", context->rows, context->total);

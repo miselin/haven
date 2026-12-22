@@ -211,11 +211,13 @@ let rec emit_expression ?(ctx_prec = 0) ~indent ~comments fmt expr =
   | With w ->
       fprintf fmt "%swith " (if w.value.unsafe then "unsafe " else "");
       List.iteri
-        (fun i (source, name) ->
+        (fun i (source, ty, name) ->
           if i > 0 then fprintf fmt ", ";
-          fprintf fmt "%a as %a"
+          fprintf fmt "%a as "
             (emit_expression ~ctx_prec:0 ~indent ~comments)
-            source emit_identifier name)
+            source;
+          Option.iter (fun ty -> fprintf fmt "%a " emit_type ty) ty;
+          fprintf fmt "%a" emit_identifier name)
         w.value.leases;
       fprintf fmt " %a" (emit_block ~indent ~comments) w.value.body
   | Ref e ->

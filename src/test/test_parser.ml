@@ -16,6 +16,18 @@ let run () =
       (Haven.Parser.parse_string source)
   in
   let formatted = format f64_source in
+  let lease_source =
+    "pub impure fn f(rc i32* p) -> i32 { unsafe with p as void* raw { raw; }; \
+     unsafe with p as raw { raw; }; 0 }"
+  in
+  assert_parse_ok "typed and inferred raw leases" lease_source;
+  let formatted_leases = format lease_source in
+  assert_true "typed raw lease formatting"
+    (string_contains formatted_leases "as void * raw");
+  assert_true "raw lease formatting roundtrip"
+    (format formatted_leases = formatted_leases);
+  assert_parse_error_contains "safe typed lease is rejected" "parse error"
+    "pub impure fn f(rc i32* p) -> i32 { with p as void* raw { raw; }; 0 }";
   assert_true "f64 formatting retains primitive spelling"
     (string_contains formatted "f64");
   assert_true "f64 formatter roundtrip" (format formatted = formatted);

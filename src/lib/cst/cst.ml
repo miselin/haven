@@ -297,7 +297,7 @@ and expression_desc =
 
 and with_expr_desc = {
   unsafe : bool;
-  leases : (expression * identifier) list;
+  leases : (expression * haven_type option * identifier) list;
   body : block;
 }
 

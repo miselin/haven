@@ -342,9 +342,12 @@ let rec expr st env depth ?(address = false) (e : Core.expression) =
         ->
           error st e.loc "casts cannot erase, forge or change managed ownership"
       | _ -> ());
-      if ls <> [] && not (is_raw target) then
+      if
+        ls <> []
+        && match target with Some (ResolvedPointer _) -> false | _ -> true
+      then
         error st e.loc
-          "scoped raw addresses cannot be cast to escaping scalar values";
+          "scoped raw addresses can only be cast to raw pointer types";
       ls
   | Core.Ref inner ->
       (match inner.value with
