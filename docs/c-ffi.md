@@ -22,13 +22,19 @@ the executable.
   while `char *const` is an immutable pointer.
 - Complete C enums whose backing integer and ordinary layout Clang can verify,
   including narrow fixed-base enums, signed/unsigned 64-bit values, aliases,
-  and implicit enumerators.
+  and implicit enumerators. Standalone anonymous enums also export their
+  integer constants, including the operation, algorithm, and option constants
+  in macOS CommonCrypto headers. They expose no enum storage type.
 - Object-like integer constant macros, including literals, macro references,
-  and integer expressions with C casts and `sizeof` using builtin type names,
-  header typedefs, or declared struct/union tags. Clang determines their values
-  and target integer types, preserving signedness and values through 64 bits.
+  and integer expressions using enum constants, C casts, and `sizeof` with
+  builtin type names, header typedefs, or declared struct/union tags. Clang
+  determines their values and target integer types, preserving signedness and
+  values through 64 bits.
   This includes macOS
-  `CLOCKS_PER_SEC` and `INADDR_LOOPBACK`. Direct object-like ASCII string
+  `CLOCKS_PER_SEC`, `CLOCK_MONOTONIC`, `CLOCK_REALTIME`, and `INADDR_LOOPBACK`.
+  Private enumerators can back public macros without being exported themselves.
+  Exact self-aliases such as `#define XML_STATUS_ERROR XML_STATUS_ERROR` also
+  import when the name is a declared enumerator. Direct object-like ASCII string
   literals import as `cstr` constants, including SQLite's `SQLITE_VERSION` and
   `SQLITE_SOURCE_ID`. Clang interprets escapes and joins adjacent ordinary
   literals, preserving control bytes. String aliases, expressions, prefixed
@@ -43,11 +49,10 @@ the executable.
   Tagged record sizes include opaque unions and bitfield records without
   enabling their field access or by-value ABI. For example, macOS
   `netinet/tcp.h`'s `TCP_MAXOLEN` imports despite using `sizeof(struct tcphdr)`.
-  Incomplete record sizes and integer expressions needing enum constants remain
-  omitted. Numeric function-like expansion is supported inside
-  object-like constants, including the integer-suffix token pasting used by
-  `INTMAX_C` and `UINTMAX_C` in standard integer limits. Pasting calls require
-  raw numeric arguments; macro-name arguments are conservatively omitted.
+  Incomplete record sizes remain omitted. Numeric function-like expansion is
+  supported inside object-like constants, including the integer-suffix token
+  pasting used by `INTMAX_C` and `UINTMAX_C` in standard integer limits. Pasting
+  calls require raw numeric arguments; macro-name arguments are conservatively omitted.
   Function-like macros themselves are not Haven functions. Stringizing, general
   identifier pasting, variadic macros, and context-dependent builtins such as
   `__LINE__` stay excluded.
@@ -123,7 +128,7 @@ explicit integer types for these cases.
 
 Rebuild objects exposing C enum types: earlier compilers assumed signed C
 `int`, which can have a different physical ABI and record layout. Enum fields
-remain excluded from the Pair32 aggregate-by-value class below.
+remain excluded from the integer aggregate-by-value classes below.
 
 Unions, bitfields, flexible-array members, and explicitly packed/aligned
 records cannot be represented as ordinary Haven structs. They remain opaque:
@@ -131,18 +136,42 @@ pointer-taking APIs can be imported, but by-value APIs and field access are
 unavailable. Use C accessor functions or a wrapper instead. The same applies
 to records containing unsupported field types.
 
-Ordinary C records can be used through pointers. On Apple AArch64, the exact
-**Pair32** class also supports by-value parameters and returns: two direct
-32-bit unqualified C integer fields, with ordinary 8-byte size and 4-byte
-alignment.
-Signed and unsigned fields may be mixed. Field typedefs, enum fields, nested
-records, vectors, special alignment/packing, and all other shapes remain
-excluded. Other targets still reject all C aggregate-by-value imports.
+Ordinary C records can be used through pointers. On Apple AArch64, these exact
+classes also support by-value parameters and returns:
+
+- **Pair32:** two direct 32-bit unqualified C integer fields, with ordinary
+  8-byte size and 4-byte alignment. Signed and unsigned fields may be mixed.
+- **Int64Pair:** two unqualified 64-bit C integer fields, with ordinary
+  16-byte size and 8-byte alignment. Signed and unsigned fields may be mixed.
+  Plain integer typedef chains verified from Clang's type nodes are supported,
+  including `CFIndex`. CoreFoundation `CFRange` therefore imports by value.
+- **DoublePair:** two unqualified binary64 fields, with ordinary 16-byte size
+  and 8-byte alignment. Plain-double typedef chains verified from Clang's type
+  nodes are supported, including the SDK's `CGFloat`. CoreGraphics `CGPoint`,
+  `CGSize`, and `CGVector` therefore import by value.
+- **DoubleQuad:** four unqualified binary64 fields, with ordinary 32-byte
+  size and 8-byte alignment. This covers Cairo's `cairo_rectangle_t`.
+- **Transform:** six unqualified binary64 fields, with ordinary 48-byte size
+  and 8-byte alignment. CoreGraphics `CGAffineTransform` imports by value,
+  including framework functions returning transforms and taking transforms.
+- **Rect:** two direct DoublePair records, with ordinary 32-byte size and
+  8-byte alignment. CoreGraphics `CGRect` imports by value. Its `size` field
+  is accessible as a record field even though `size` is also a Haven keyword.
+
+32-bit integer field typedefs, qualified or modified scalar aliases, enum fields,
+nested records of other shapes, vectors, special alignment/packing, and all
+other shapes remain excluded. Other targets still reject all C aggregate-by-value
+imports.
 
 This rule is applied consistently to Haven internal/public functions,
 callbacks, lifecycle arguments, and variadic tails, not just direct C calls.
-Rebuild all Haven objects using Pair32 interfaces: their physical ABI changed
-from a raw LLVM struct to a single 64-bit value. See
+Rebuild all Haven objects using these interfaces: Pair32 now uses a single
+64-bit physical value, Int64Pair uses a two-element 64-bit integer array for
+arguments and results, and two-double records use an LLVM double-array argument
+with an ordinary record result. Nested pair records and flat four-double records
+use a four-double array argument and ordinary record result. Six-double records use a private argument
+copy passed by pointer and a hidden result pointer, consistently including
+callbacks and indirect calls. See
 [C aggregate ABI lowering](c-aggregate-abi.md) for evidence, tests, and the
 roadmap for broader support. Manually declaring a foreign function
 does not verify that its signature matches the C declaration.

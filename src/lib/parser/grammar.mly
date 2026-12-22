@@ -157,7 +157,7 @@ type_defn:
   ;
 
 struct_decl: STRUCT LBRACE f=list(struct_field) RBRACE { mk_loc $startpos $endpos { fields = f } } ;
-struct_field: t=haven_type n=identifier SEMICOLON {
+struct_field: t=haven_type n=field_identifier SEMICOLON {
     let field : struct_field_desc = { name = n; ty = t } in
     mk_loc $startpos $endpos field
 } ;
@@ -309,8 +309,8 @@ unary:
 postfix:
   | p=postfix LPAREN e=expr_seq RPAREN { mk_expr $startpos $endpos (Call (mk_loc $startpos $endpos { target = p; params = e })) }
   | p=postfix LBRACKET e=expr RBRACKET { mk_expr $startpos $endpos (Index (mk_loc $startpos $endpos { target = p; index = e })) }
-  | p=postfix DOT i=identifier { mk_expr $startpos $endpos (Field (mk_loc $startpos $endpos { target = p; arrow = false; field = i })) }
-  | p=postfix ARROW i=identifier { mk_expr $startpos $endpos (Field (mk_loc $startpos $endpos { target = p; arrow = true; field = i })) }
+  | p=postfix DOT i=field_identifier { mk_expr $startpos $endpos (Field (mk_loc $startpos $endpos { target = p; arrow = false; field = i })) }
+  | p=postfix ARROW i=field_identifier { mk_expr $startpos $endpos (Field (mk_loc $startpos $endpos { target = p; arrow = true; field = i })) }
   | p=primary { p }
 
 expr_seq: exprs=separated_list(COMMA, expr) { exprs } ;
@@ -423,6 +423,11 @@ identifier:
   | GC { mk_id "gc" $startpos $endpos }
   | WEAK { mk_id "weak" $startpos $endpos }
   | LIST { mk_id "list" $startpos $endpos }
+  ;
+
+field_identifier:
+  | i=identifier { i }
+  | SIZE { mk_id "size" $startpos $endpos }
   ;
 
 (** TYPES **)

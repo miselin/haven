@@ -823,8 +823,10 @@ let field_decls target_info node_by_id fields =
     | field :: rest -> (
         let name = node_name field in
         let ty_text = Option.value ~default:"" (qual_type field) in
-        if should_skip_exported_name name || not (is_valid_identifier name) then
-          None
+        if
+          should_skip_exported_name name
+          || not (Parser.is_field_identifier name)
+        then None
         else if yojson_bool "isBitfield" field || has_layout_attributes field
         then None
         else if
@@ -847,7 +849,21 @@ let record_is_union json qual =
   | Some "union" -> true
   | _ -> starts_with ~prefix:"union " qual
 
+let rec record_definition node_by_id json =
+  if yojson_bool "completeDefinition" json || has_layout_attributes json then
+    json
+  else
+    match yojson_string_opt "previousDecl" json with
+    | Some id -> (
+        match Hashtbl.find_opt node_by_id id with
+        | Some previous -> record_definition node_by_id previous
+        | None -> json)
+    | None -> json
+
 let make_struct_decl target_info node_by_id ~name json qual =
+  (* A tag typedef may own a later, incomplete redeclaration of a complete
+     record, as CGPoint does in the macOS SDK. Keep the complete definition. *)
+  let json = record_definition node_by_id json in
   let fields =
     yojson_list "inner" json
     |> List.filter (fun child -> String.equal (node_kind child) "FieldDecl")
@@ -862,8 +878,9 @@ let make_struct_decl target_info node_by_id ~name json qual =
 
 let enum_decls enum_infos name json =
   match Hashtbl.find_opt enum_infos (node_id json) with
-  | Some (underlying, constants) -> CTypeAlias (name, underlying) :: constants
-  | None -> [ CTypeForward name ]
+  | Some (Some underlying, constants) ->
+      CTypeAlias (name, underlying) :: constants
+  | Some (None, _) | None -> [ CTypeForward name ]
 
 let typedef_owned_tag json =
   let rec find_owned_tag = function
@@ -1005,7 +1022,11 @@ let decls_of_node target_info node_by_id enum_infos blocked_enums json =
           | Some decl -> [ decl ]
           | None -> [])
     | "EnumDecl" ->
-        if String.equal name "" || not (is_valid_identifier name) then []
+        if String.equal name "" then
+          match Hashtbl.find_opt enum_infos (node_id json) with
+          | Some (_, constants) -> constants
+          | None -> []
+        else if not (is_valid_identifier name) then []
         else enum_decls enum_infos name json
     | _ -> []
 
@@ -1026,10 +1047,106 @@ let render_source decls =
   in
   String.concat "\n\n" (List.map render_decl (forward_decls @ decls))
 
-(* LLVM aggregate values are not C ABI signatures: e.g. Apple AArch64
-   passes a pair of C ints as one i64, not two i32 arguments. Keep records
-   usable through pointers; admit only the explicitly proven Pair32 class. *)
-let prune_unsupported_function_abis ~allow_pair32 decls =
+(* Only plain typedef chains can prove scalar aggregate fields. Desugared
+   spelling alone loses qualifiers, alignment and vectors. *)
+let plain_scalar_aliases target_info nodes node_by_id =
+  (* A later attributed redeclaration invalidates an earlier plain proof,
+     including aliases that still reference the earlier declaration's ID. *)
+  let typedefs = Hashtbl.create 128 in
+  List.iter
+    (fun node ->
+      if node_kind node = "TypedefDecl" then
+        let name = node_name node in
+        let previous =
+          Option.value ~default:[] (Hashtbl.find_opt typedefs name)
+        in
+        Hashtbl.replace typedefs name (node :: previous))
+    nodes;
+  let tag_names =
+    nodes
+    |> List.filter (fun node ->
+        List.mem (node_kind node) [ "RecordDecl"; "EnumDecl" ])
+    |> List.map node_name
+  in
+  let rec plain_scalar seen node =
+    let children = yojson_list "inner" node in
+    match (node_kind node, children) with
+    | "BuiltinType", [] -> (
+        match qual_type node with
+        | Some "double" -> Some C_abi.Double
+        | Some text -> (
+            match parse_c_type target_info text with
+            | CInt (_, 64) -> Some (C_abi.Integer 64)
+            | _ -> None)
+        | None -> None)
+    | "TypedefDecl", _ -> (
+        if List.mem (node_name node) tag_names then None
+        else
+          let fields =
+            List.map
+              (fun decl ->
+                match yojson_list "inner" decl with
+                | [ child ] -> plain_scalar seen child
+                | _ -> None)
+              (Hashtbl.find typedefs (node_name node))
+          in
+          match fields with
+          | Some field :: rest when List.for_all (( = ) (Some field)) rest ->
+              Some field
+          | _ -> None)
+    | ("ElaboratedType" | "ParenType"), [ child ] -> plain_scalar seen child
+    | "TypedefType", _ -> (
+        match yojson_member_opt "decl" node with
+        | Some decl when not (List.mem (node_id decl) seen) ->
+            Option.bind
+              (Hashtbl.find_opt node_by_id (node_id decl))
+              (plain_scalar (node_id decl :: seen))
+        | _ -> None)
+    | _ -> None
+  in
+  List.filter_map
+    (fun node ->
+      if node_kind node = "TypedefDecl" then
+        Option.map (fun field -> (node_name node, field)) (plain_scalar [] node)
+      else None)
+    nodes
+
+let modified_record_aliases nodes =
+  let tag_names =
+    nodes
+    |> List.filter (fun node -> node_kind node = "RecordDecl")
+    |> List.map node_name
+  in
+  let is_plain_record_alias node =
+    let record_type =
+      match yojson_list "inner" node with
+      | [ child ] when node_kind child = "ElaboratedType" -> (
+          match yojson_list "inner" child with
+          | [ record_type ] -> Some record_type
+          | _ -> None)
+      | [ record_type ] -> Some record_type
+      | _ -> None
+    in
+    Option.fold ~none:false
+      ~some:(fun record_type ->
+        node_kind record_type = "RecordType"
+        && Option.fold ~none:false
+             ~some:(fun decl ->
+               node_kind decl = "RecordDecl" && node_name decl = node_name node)
+             (yojson_member_opt "decl" record_type))
+      record_type
+  in
+  nodes
+  |> List.filter (fun node ->
+      node_kind node = "TypedefDecl"
+      && List.mem (node_name node) tag_names
+      && not (is_plain_record_alias node))
+  |> List.map node_name
+
+(* LLVM aggregate values are not C ABI signatures. Keep unsupported records
+   usable through pointers; admit only the explicitly proven classes. *)
+let prune_unsupported_function_abis ~allow_aggregates ~scalar_aliases
+    ~modified_record_aliases decls =
   let aliases =
     List.filter_map
       (function CTypeAlias (name, ty) -> Some (name, ty) | _ -> None)
@@ -1040,11 +1157,26 @@ let prune_unsupported_function_abis ~allow_pair32 decls =
       (function CTypeStruct (name, fields) -> Some (name, fields) | _ -> None)
       decls
   in
-  (* Field aliases may hide alignment or vector attributes that this importer
-     does not yet model. Verified enum storage alone does not prove an
-     aggregate ABI. Only direct C integer fields prove
-     this first aggregate class; record-name aliases remain supported. *)
-  let integer_width = function CInt (_, bits) -> Some bits | _ -> None in
+  let abi_scalar_field = function
+    | CInt (_, bits) -> C_abi.Integer bits
+    | CDouble -> C_abi.Double
+    | CNamed name ->
+        Option.value ~default:C_abi.Other (List.assoc_opt name scalar_aliases)
+    | _ -> C_abi.Other
+  in
+  let abi_field = function
+    | CNamed name
+      when not
+             (List.mem_assoc name aliases
+             || List.mem name modified_record_aliases) -> (
+        match List.assoc_opt name records with
+        | Some [ (_, first); (_, second) ]
+          when abi_scalar_field first = C_abi.Double
+               && abi_scalar_field second = C_abi.Double ->
+            C_abi.Record [ C_abi.Double; C_abi.Double ]
+        | _ -> C_abi.Other)
+    | ty -> abi_scalar_field ty
+  in
   let rec abi_value seen = function
     | CVoid | CInt _ | CFloat | CDouble | CString | CPointer _ -> true
     | CArray _ | CUnsupported _ -> false
@@ -1056,11 +1188,13 @@ let prune_unsupported_function_abis ~allow_pair32 decls =
           match List.assoc_opt name aliases with
           | Some ty -> abi_value (name :: seen) ty
           | None ->
-              allow_pair32
+              allow_aggregates
               && Option.fold ~none:false
                    ~some:(fun fields ->
-                     C_abi.is_pair32
-                       (List.map (fun (_, ty) -> integer_width ty) fields))
+                     Option.is_some
+                       (C_abi.aggregate_plan
+                          (Llvm_target.Target.default_triple ())
+                          (List.map (fun (_, ty) -> abi_field ty) fields)))
                    (List.assoc_opt name records))
   in
   let rec callbacks_supported = function
@@ -1146,8 +1280,11 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
     List.filter_map
       (fun node ->
         let name = node_name node in
-        if (not (is_valid_identifier name)) || has_layout_attributes node then
-          None
+        let anonymous = node_kind node = "EnumDecl" && name = "" in
+        if
+          ((not anonymous) && not (is_valid_identifier name))
+          || has_layout_attributes node
+        then None
         else
           let tag =
             match node_kind node with
@@ -1164,8 +1301,11 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
                 Some
                   ( node,
                     tag,
-                    if node_kind node = "EnumDecl" then "enum " ^ name else name
-                  )))
+                    if anonymous then None
+                    else
+                      Some
+                        (if node_kind node = "EnumDecl" then "enum " ^ name
+                         else name) )))
       nodes
   in
   let integer_types =
@@ -1186,16 +1326,10 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
   let probes =
     List.mapi
       (fun index (node, tag, spelling) ->
-        let type_probe = Printf.sprintf "__haven_enum_type_%d" index in
-        let branches =
-          List.mapi
-            (fun code ty ->
-              Printf.sprintf
-                "%s: ((sizeof(%s) == sizeof(%s) && _Alignof(%s) == \
-                 _Alignof(%s)) ? %d : 0)"
-                ty spelling ty spelling ty (code + 1))
-            integer_types
-          |> String.concat ", "
+        let type_probe =
+          Option.map
+            (fun _ -> Printf.sprintf "__haven_enum_type_%d" index)
+            spelling
         in
         let values =
           constants tag
@@ -1204,24 +1338,43 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
               is_valid_identifier name && not (should_skip_exported_name name))
           |> List.mapi (fun n constant ->
               let probe = Printf.sprintf "__haven_enum_value_%d_%d" index n in
+              let value =
+                match type_probe with
+                | Some type_probe ->
+                    Printf.sprintf "__builtin_choose_expr(%s != 0, (%s), 0)"
+                      type_probe (node_name constant)
+                | None -> node_name constant
+              in
               ( constant,
                 probe,
                 Printf.sprintf
-                  "#ifndef %s\n\
-                   #undef %s\n\
-                   enum { %s = __builtin_choose_expr(%s != 0, (%s), 0) };\n\
-                   #endif\n"
-                  (node_name constant) probe probe type_probe
-                  (node_name constant) ))
+                  "#ifndef %s\n#undef %s\nenum { %s = (%s) };\n#endif\n"
+                  (node_name constant) probe probe value ))
+        in
+        let value_source =
+          String.concat "" (List.map (fun (_, _, source) -> source) values)
         in
         let source =
-          Printf.sprintf
-            "#ifndef %s\n\
-             #undef %s\n\
-             enum { %s = _Generic((%s)0, %s, default: 0) };\n\
-             %s#endif\n"
-            (node_name node) type_probe type_probe spelling branches
-            (String.concat "" (List.map (fun (_, _, source) -> source) values))
+          match (type_probe, spelling) with
+          | Some type_probe, Some spelling ->
+              let branches =
+                List.mapi
+                  (fun code ty ->
+                    Printf.sprintf
+                      "%s: ((sizeof(%s) == sizeof(%s) && _Alignof(%s) == \
+                       _Alignof(%s)) ? %d : 0)"
+                      ty spelling ty spelling ty (code + 1))
+                  integer_types
+                |> String.concat ", "
+              in
+              Printf.sprintf
+                "#ifndef %s\n\
+                 #undef %s\n\
+                 enum { %s = _Generic((%s)0, %s, default: 0) };\n\
+                 %s#endif\n"
+                (node_name node) type_probe type_probe spelling branches
+                value_source
+          | _ -> value_source
         in
         (node, tag, type_probe, values, source))
       candidates
@@ -1260,44 +1413,47 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
         List.iter
           (fun (node, tag, type_probe, values, _) ->
             let underlying =
-              Option.bind (Hashtbl.find_opt evaluated type_probe) (fun expr ->
-                  Option.bind (yojson_string_opt "value" expr) (fun code ->
-                      Option.bind (int_of_string_opt code) (fun code ->
-                          Option.bind
-                            (if code <= 0 then None
-                             else List.nth_opt integer_types (code - 1))
-                            (fun ty ->
-                              match parse_c_type target_info ty with
-                              | CInt (_, (8 | 16 | 32 | 64)) as ty -> Some ty
-                              | _ -> None))))
+              Option.bind type_probe (fun type_probe ->
+                  Option.bind (Hashtbl.find_opt evaluated type_probe)
+                    (fun expr ->
+                      Option.bind (yojson_string_opt "value" expr) (fun code ->
+                          Option.bind (int_of_string_opt code) (fun code ->
+                              Option.bind
+                                (if code <= 0 then None
+                                 else List.nth_opt integer_types (code - 1))
+                                (fun ty ->
+                                  match parse_c_type target_info ty with
+                                  | CInt (_, (8 | 16 | 32 | 64)) as ty ->
+                                      Some ty
+                                  | _ -> None)))))
             in
-            Option.iter
-              (fun underlying ->
-                let decls =
-                  List.filter_map
-                    (fun (constant, probe, _) ->
-                      Option.bind (Hashtbl.find_opt evaluated probe)
-                        (fun expr ->
-                          let ty =
-                            match
-                              Option.map (parse_c_type target_info)
-                                (qual_type expr)
-                            with
-                            | Some (CInt (_, (8 | 16 | 32 | 64)) as ty) -> ty
-                            | _ -> underlying
-                          in
-                          Option.bind (yojson_string_opt "value" expr)
-                            (fun value ->
-                              Option.map
-                                (fun value ->
-                                  CConstDecl
-                                    { name = node_name constant; ty; value })
-                                (integer_value_source ty value))))
-                    values
-                in
-                Hashtbl.replace infos (node_id node) (underlying, decls);
-                Hashtbl.replace infos (node_id tag) (underlying, decls))
-              underlying)
+            (* Standalone anonymous enums expose constants, not a storage type.
+               Their values need no compatible enum representation. *)
+            if Option.is_none type_probe || Option.is_some underlying then (
+              let decls =
+                List.filter_map
+                  (fun (constant, probe, _) ->
+                    Option.bind (Hashtbl.find_opt evaluated probe) (fun expr ->
+                        let ty =
+                          match
+                            Option.map (parse_c_type target_info)
+                              (qual_type expr)
+                          with
+                          | Some (CInt (_, (8 | 16 | 32 | 64)) as ty) -> Some ty
+                          | _ -> underlying
+                        in
+                        Option.bind ty (fun ty ->
+                            Option.bind (yojson_string_opt "value" expr)
+                              (fun value ->
+                                Option.map
+                                  (fun value ->
+                                    CConstDecl
+                                      { name = node_name constant; ty; value })
+                                  (integer_value_source ty value)))))
+                  values
+              in
+              Hashtbl.replace infos (node_id node) (underlying, decls);
+              Hashtbl.replace infos (node_id tag) (underlying, decls)))
           probes
     | Unix.WEXITED _ | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
         failwith
@@ -1328,10 +1484,10 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
    In particular, context-dependent builtins must not become constants at the
    generated probe's location. Function macros may paste integer suffixes, but
    not construct identifiers that could hide such a dependency. Known type
-   names and record tags permit casts and sizeof; active macros still take
-   precedence. Clang can evaluate a record's size even when Haven cannot expose
-   its fields or pass it by value. *)
-let integer_macro_names ~type_names definitions =
+   names, record tags, and enum constants permit casts, sizeof, and enum-based
+   expressions; active macros still take precedence. Private enumerators may
+   back public macros without themselves becoming exported bindings. *)
+let integer_macro_names ~type_names ~enum_names definitions =
   let definitions = List.to_seq definitions |> Hashtbl.of_seq in
   let checked = Hashtbl.create 64 in
   let type_names =
@@ -1369,7 +1525,11 @@ let integer_macro_names ~type_names definitions =
                  && uses_paste (name :: active) token)
   in
   let rec valid_macro active name =
-    if List.mem name active then false
+    if List.mem name active then
+      (* C headers also use self-aliases to make enumerators visible to #ifdef.
+         Only the exact self-alias is safe, not arbitrary macro cycles. *)
+      List.mem name enum_names
+      && Hashtbl.find_opt definitions name = Some (None, name)
     else
       match Hashtbl.find_opt checked name with
       | Some valid -> valid
@@ -1406,7 +1566,7 @@ let integer_macro_names ~type_names definitions =
             let valid_reference =
               (not literal_args)
               && (if Hashtbl.mem definitions name then valid_macro active name
-                  else List.mem name type_names)
+                  else List.mem name type_names || List.mem name enum_names)
               &&
               let after = skip_spaces text finish in
               if uses_paste [] name && after < len && text.[after] = '(' then
@@ -1571,8 +1731,8 @@ let floating_value_source value =
   in
   String.sub text 0 (finish (String.length text - 1))
 
-let constant_macro_decls target_info ~type_names ~include_flags ~include_source
-    ~wrapper ~decls =
+let constant_macro_decls target_info ~type_names ~enum_names ~include_flags
+    ~include_source ~wrapper ~decls =
   let result =
     run_command_capture ~prog:"clang"
       ~args:([ "-dM"; "-E"; "-x"; "c" ] @ include_flags @ [ wrapper ])
@@ -1618,7 +1778,7 @@ let constant_macro_decls target_info ~type_names ~include_flags ~include_source
         |> List.filter exported
       in
       let names =
-        integer_macro_names ~type_names definitions
+        integer_macro_names ~type_names ~enum_names definitions
         |> List.filter (fun name ->
             exported name && not (List.mem name floating_names))
         |> fun names -> names @ floating_names @ string_names
@@ -1815,15 +1975,25 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                       Int.compare left right)
                   |> List.map snd
                   |> prune_unsupported_function_abis
-                       ~allow_pair32:
+                       ~scalar_aliases:
+                         (plain_scalar_aliases target_info nodes node_by_id)
+                       ~modified_record_aliases:(modified_record_aliases nodes)
+                       ~allow_aggregates:
                          (target_info.apple_arm64
-                         && C_abi.supports_pair32
+                         && C_abi.supports_aggregates
                               (Llvm_target.Target.default_triple ()))
                   |> prune_unlowerable_decls
                 in
                 let decls =
                   decls
                   @ constant_macro_decls target_info
+                      ~enum_names:
+                        (nodes
+                        |> List.filter (fun node -> node_kind node = "EnumDecl")
+                        |> List.concat_map (yojson_list "inner")
+                        |> List.filter (fun node ->
+                            node_kind node = "EnumConstantDecl")
+                        |> List.map node_name)
                       ~type_names:
                         (nodes
                         |> List.filter (fun node ->

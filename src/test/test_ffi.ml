@@ -41,7 +41,8 @@ int check_args(int marker, ...) {
 int main(void) { return sut(); }
 |}
 
-let run_native ?header ?(compiler = "cc") ~name ~source ~harness () =
+let run_native ?header ?(compiler = "cc") ?(link_args = []) ~name ~source
+    ~harness () =
   with_temp_dir ("haven-ffi-" ^ name) (fun temp ->
       let hv = Filename.concat temp "sut.hv" in
       let c = Filename.concat temp "harness.c" in
@@ -61,6 +62,7 @@ let run_native ?header ?(compiler = "cc") ~name ~source ~harness () =
             (Test_rc.run_command_capture ~prog:compiler
                ~args:
                  ([ c; obj; runtime; "-o"; exe ]
+                 @ link_args
                  @
                  if Haven.Ast.Platform_defaults_common.is_linux_host () then
                    [ "-no-pie"; "-lm" ]
@@ -86,6 +88,24 @@ let macro_header =
 #include <stdint.h>
 #include <stddef.h>
 #include <math.h>
+enum { __FfiOption = 4, FfiNextOption };
+enum { FfiSelf = 7 };
+#define FfiSelf FfiSelf
+enum { __FfiMinimum = (-9223372036854775807LL - 1) };
+enum { __FfiMaximum = 0xffffffffffffffffULL };
+enum : unsigned char { __FfiByteEnum = 251 };
+enum { FfiShadowed = 1 };
+#define FfiShadowed __LINE__
+enum { FfiPastedL = 9 };
+#define FFI_ENUM_ALIAS __FfiOption
+#define FFI_ENUM_FLAGS (FFI_ENUM_ALIAS | (FfiNextOption << 4))
+#define FFI_ENUM_FUNCTION FFI_COMBINE(__FfiOption, FfiNextOption)
+#define FFI_ENUM_MIN __FfiMinimum
+#define FFI_ENUM_MAX __FfiMaximum
+#define FFI_ENUM_BYTE __FfiByteEnum
+#define FFI_ENUM_PROMOTED (FFI_ENUM_BYTE + 1)
+#define FFI_ENUM_SHADOW FfiShadowed
+#define FFI_ENUM_PASTED FFI_PASTE_SUFFIX(FfiPasted)
 typedef unsigned char FfiByte;
 typedef uint64_t FfiMask;
 typedef struct { uint8_t tag; uint64_t value; } FfiLayout;
@@ -204,6 +224,9 @@ int check_strings(const char *version, const char *escaped, const char *joined,
                   const char *bytes, const char *empty);
 int check_floating_constants(double exponent, float rounded, double hex,
                              double tiny, float signed_zero, double pi, double e);
+int check_enum_macros(int alias, int flags, int function, int self,
+                      long long minimum, unsigned long long maximum,
+                      unsigned char byte, int promoted);
 |}
 
 let run_macros () =
@@ -262,6 +285,10 @@ let run_macros () =
           "FFI_CONTEXT";
           "FFI_DIVZERO";
           "FFI_BAD_SHIFT";
+          "FFI_ENUM_SHADOW";
+          "FfiShadowed";
+          "FFI_ENUM_PASTED";
+          "__FfiOption";
           "__FFI_BASE";
           "_LP64";
           "match";
@@ -297,6 +324,14 @@ let run_macros () =
           ("FFI_MIN", Haven.Token.Signed, 64);
           ("FFI_CALL", Haven.Token.Signed, 32);
           ("FFI_NESTED", Haven.Token.Signed, 32);
+          ("FFI_ENUM_ALIAS", Haven.Token.Signed, 32);
+          ("FFI_ENUM_FLAGS", Haven.Token.Signed, 32);
+          ("FFI_ENUM_FUNCTION", Haven.Token.Signed, 32);
+          ("FfiSelf", Haven.Token.Signed, 32);
+          ("FFI_ENUM_MIN", Haven.Token.Signed, 64);
+          ("FFI_ENUM_MAX", Haven.Token.Unsigned, 64);
+          ("FFI_ENUM_BYTE", Haven.Token.Unsigned, 8);
+          ("FFI_ENUM_PROMOTED", Haven.Token.Signed, 32);
           ("FFI_MAX", Haven.Token.Unsigned, 64);
           ("FFI_FORWARDED_MAX", Haven.Token.Signed, 64);
           ("INTMAX_MIN", Haven.Token.Signed, 64);
@@ -357,7 +392,7 @@ let run_macros () =
         Analysis.Semantic rejected.semantic.diagnostics;
       assert_any_diagnostic_message_contains "floating macro assignment wording"
         "assignment to immutable binding M_PI" rejected.semantic.diagnostics);
-  run_native ~header:macro_header ~name:"macros"
+  run_native ~compiler:"clang" ~header:macro_header ~name:"macros"
     ~source:
       {|
 cimport "api.h";
@@ -365,6 +400,9 @@ pub impure fn sut() -> i32 {
   if FFI_UNSIGNED / 2 != 2147483647 { ret 1; };
   if FFI_FORWARDED_MAX != INTMAX_MAX { ret 2; };
   if FFI_TYPED_CALL != FFI_CAST_MAX { ret 3; };
+  if check_enum_macros(FFI_ENUM_ALIAS, FFI_ENUM_FLAGS, FFI_ENUM_FUNCTION,
+                       FfiSelf, FFI_ENUM_MIN, FFI_ENUM_MAX,
+                       FFI_ENUM_BYTE, FFI_ENUM_PROMOTED) != 0 { ret 7; };
   if check_strings(FFI_STRING, FFI_ESCAPED, FFI_CONCAT,
                    FFI_STRING_BYTES, FFI_STRING_EMPTY) != 0 { ret 5; };
   if check_floating_constants(FFI_FLOAT, FFI_FLOAT32, FFI_FLOAT_HEX,
@@ -383,6 +421,14 @@ pub impure fn sut() -> i32 {
 #include "api.h"
 #include <string.h>
 extern int sut(void);
+int check_enum_macros(int alias, int flags, int function, int self,
+                      long long minimum, unsigned long long maximum,
+                      unsigned char byte, int promoted) {
+  return alias != FFI_ENUM_ALIAS || flags != FFI_ENUM_FLAGS
+      || function != FFI_ENUM_FUNCTION || self != FfiSelf
+      || minimum != FFI_ENUM_MIN || maximum != FFI_ENUM_MAX
+      || byte != FFI_ENUM_BYTE || promoted != FFI_ENUM_PROMOTED;
+}
 int check_strings(const char *version, const char *escaped, const char *joined,
                   const char *bytes, const char *empty) {
   return memcmp(version, FFI_STRING, sizeof(FFI_STRING))
@@ -421,6 +467,25 @@ int check_typed_constants(unsigned char byte, signed char negative,
 int main(void) { return sut(); }
 |}
     ()
+
+let run_clocks () =
+  run_native ~name:"clocks"
+    ~source:
+      {|
+cimport "time.h";
+pub impure fn sut() -> i32 {
+  let mut timespec now = { 0, 0 };
+  let mut timespec resolution = { 0, 0 };
+  if clock_gettime(CLOCK_REALTIME, ref now) != 0 || now.tv_sec <= 0 { ret 1; };
+  if clock_gettime(CLOCK_MONOTONIC, ref now) != 0 || now.tv_sec < 0 ||
+     now.tv_nsec < 0 || now.tv_nsec >= 1000000000 { ret 2; };
+  if clock_getres(CLOCK_MONOTONIC, ref resolution) != 0 ||
+     resolution.tv_sec < 0 || resolution.tv_nsec < 0 ||
+     resolution.tv_nsec >= 1000000000 { ret 3; };
+  0
+}
+|}
+    ~harness:"extern int sut(void); int main(void) { return sut(); }" ()
 
 let pointer_header =
   {|
@@ -528,6 +593,11 @@ int main(void) {
 
 let enum_header =
   {|
+enum { StreamRead = 1, StreamWrite = 2, StreamReadWrite = StreamRead | StreamWrite };
+enum { StreamError = -17, StreamNextError, StreamMinimum = (-9223372036854775807LL - 1) };
+enum { StreamMaximum = 0xffffffffffffffffULL };
+int check_stream_options(unsigned int flags, int error, int next_error,
+                         long long minimum, unsigned long long maximum);
 typedef enum { SmallZero, SmallOne, SmallExplicit = 7, SmallNext } Small;
 typedef enum {
   WideBase = 0xffffffffU, WideNext, WideMax = 0xffffffffffffffffULL
@@ -584,6 +654,8 @@ pub impure fn relay_signed(SignedCallback callback, SignedWide value) -> SignedW
   callback(value)
 }
 pub impure fn sut() -> i32 {
+  if check_stream_options(StreamReadWrite, StreamError, StreamNextError,
+                          StreamMinimum, StreamMaximum) != 0 { ret 11; };
   if SmallZero != 0 || SmallOne != 1 || SmallNext != 8 { ret 1; };
   if WideBase != 4294967295 || WideNext != 4294967296 ||
       WideMax != as<u64>(-1) { ret 2; };
@@ -630,6 +702,11 @@ extern UnsignedShort haven_unsigned_short(UnsignedShort);
 extern WideAlias relay_wide(WideCallback, WideAlias);
 extern SignedWide relay_signed(SignedCallback, SignedWide);
 static int live_records;
+int check_stream_options(unsigned int flags, int error, int next_error,
+                         long long minimum, unsigned long long maximum) {
+  return flags != (StreamRead | StreamWrite) || error != StreamError ||
+    next_error != StreamNextError || minimum != StreamMinimum || maximum != StreamMaximum;
+}
 WideAlias enum_wide(WideAlias value) { return value; }
 SignedWide enum_signed(SignedWide value) { return value; }
 SignedByte enum_signed_byte(SignedByte value) { return value; }
@@ -701,6 +778,68 @@ typedef struct { int x; float y; } MixedPair;
 typedef struct { long long x; } Single64;
 typedef struct { int x; int y; int z; } Triple32;
 typedef struct { Point nested; } NestedPair;
+typedef struct { double x; double y; } DoublePair;
+DoublePair double_pair(DoublePair p);
+typedef double PlainDouble;
+typedef PlainDouble DoubleChain;
+typedef struct { DoubleChain x; PlainDouble y; } DoubleAliasPair;
+DoubleAliasPair double_alias_pair(DoubleAliasPair p);
+typedef double AlignedDouble __attribute__((aligned(16)));
+typedef AlignedDouble AlignedDoubleChain;
+typedef struct { AlignedDoubleChain x; AlignedDoubleChain y; } AlignedDoublePair;
+AlignedDoublePair wrong_aligned_double(AlignedDoublePair p);
+typedef double VectorDouble __attribute__((vector_size(16)));
+typedef struct { VectorDouble x; VectorDouble y; } VectorDoublePair;
+VectorDoublePair wrong_vector_double(VectorDoublePair p);
+typedef const double ConstDouble;
+typedef struct { ConstDouble x; ConstDouble y; } ConstDoublePair;
+ConstDoublePair wrong_const_double(ConstDoublePair p);
+typedef struct __attribute__((packed)) { double x; double y; } PackedDoublePair;
+PackedDoublePair wrong_packed_double(PackedDoublePair p);
+typedef struct { double x; double y; double z; } DoubleTriple;
+DoubleTriple wrong_double_triple(DoubleTriple p);
+typedef struct { DoublePair value; } NestedDouble;
+NestedDouble wrong_nested_double(NestedDouble p);
+typedef struct { DoublePair first; DoubleAliasPair second; } NestedDoublePairs;
+NestedDoublePairs nested_double_pairs(NestedDoublePairs p);
+typedef struct __attribute__((packed)) { DoublePair first; DoublePair second; } PackedNestedDoublePairs;
+PackedNestedDoublePairs wrong_packed_nested_double(PackedNestedDoublePairs p);
+typedef struct { AlignedDoublePair first; DoublePair second; } ModifiedNestedDoublePairs;
+ModifiedNestedDoublePairs wrong_modified_nested_double(ModifiedNestedDoublePairs p);
+struct AlignedTagPair { double x, y; };
+typedef struct AlignedTagPair AlignedTagPair __attribute__((aligned(32)));
+typedef struct { AlignedTagPair first; DoublePair second; } AlignedTagNestedPair;
+AlignedTagNestedPair wrong_aligned_tag_nested(AlignedTagNestedPair p);
+struct QualifiedTagPair { double x, y; };
+typedef const struct QualifiedTagPair QualifiedTagPair;
+typedef struct { QualifiedTagPair first; DoublePair second; } QualifiedTagNestedPair;
+QualifiedTagNestedPair wrong_qualified_tag_nested(QualifiedTagNestedPair p);
+typedef struct { double a, b, c, d; } FlatDoubleQuad;
+FlatDoubleQuad flat_double_quad(FlatDoubleQuad p);
+typedef struct { PlainDouble a,b,c,d,tx,ty; } FlatTransform;
+FlatTransform flat_transform(FlatTransform p);
+typedef struct __attribute__((packed)) { double a,b,c,d,tx,ty; } PackedTransform;
+PackedTransform wrong_packed_transform(PackedTransform p);
+typedef struct __attribute__((aligned(16))) { double a,b,c,d,tx,ty; } AlignedTransform;
+AlignedTransform wrong_aligned_transform(AlignedTransform p);
+typedef struct { ConstDouble a,b,c,d,tx,ty; } ConstTransform;
+ConstTransform wrong_const_transform(ConstTransform p);
+typedef struct { double a,b,c,d,tx; int ty; } MixedTransform;
+MixedTransform wrong_mixed_transform(MixedTransform p);
+typedef struct { double a,b,c,d,tx,ty,extra; } SevenDoubles;
+SevenDoubles wrong_seven_doubles(SevenDoubles p);
+struct DoubleNameClash { double value; };
+typedef double DoubleNameClash;
+typedef DoubleNameClash ClashAlias;
+typedef struct { ClashAlias x; ClashAlias y; } DoubleClashPair;
+DoubleClashPair wrong_double_clash(DoubleClashPair p);
+typedef double RedeclaredDouble;
+typedef RedeclaredDouble EarlyDoubleAlias;
+typedef double RedeclaredDouble __attribute__((aligned(16)));
+typedef struct { RedeclaredDouble x; RedeclaredDouble y; } RedeclaredDoublePair;
+RedeclaredDoublePair wrong_redeclared_double(RedeclaredDoublePair p);
+typedef struct { EarlyDoubleAlias x; EarlyDoubleAlias y; } EarlyDoublePair;
+EarlyDoublePair wrong_early_double(EarlyDoublePair p);
 PackedPair wrong_packed_pair(PackedPair p);
 AlignedPair wrong_aligned_pair(AlignedPair p);
 FloatPair wrong_float_pair(FloatPair p);
@@ -724,12 +863,48 @@ typedef struct { Vector32 x; Vector32 y; } VectorAliasPair;
 VectorAliasPair wrong_vector_alias(VectorAliasPair p);
 typedef struct { int x __attribute__((vector_size(4))); int y __attribute__((vector_size(4))); } DirectVectorPair;
 DirectVectorPair wrong_direct_vector(DirectVectorPair p);
+typedef long Plain64;
+typedef Plain64 Plain64Chain;
+typedef struct { Plain64Chain x; unsigned long y; } Int64Pair;
+Int64Pair int64_pair(Int64Pair p);
+typedef struct { long x; long y; } Direct64Pair;
+Direct64Pair direct64_pair(Direct64Pair p);
+typedef const long Const64;
+typedef struct { Const64 x; Const64 y; } Const64Pair;
+Const64Pair wrong_const64(Const64Pair p);
+typedef volatile long Volatile64;
+typedef struct { Volatile64 x; Volatile64 y; } Volatile64Pair;
+Volatile64Pair wrong_volatile64(Volatile64Pair p);
+typedef long Aligned64 __attribute__((aligned(16)));
+typedef Aligned64 Aligned64Chain;
+typedef struct { Aligned64Chain x; Aligned64Chain y; } Aligned64Pair;
+Aligned64Pair wrong_aligned64(Aligned64Pair p);
+typedef long Vector64 __attribute__((vector_size(8)));
+typedef struct { Vector64 x; Vector64 y; } Vector64Pair;
+Vector64Pair wrong_vector64(Vector64Pair p);
+typedef long Redeclared64;
+typedef Redeclared64 Early64;
+typedef long Redeclared64 __attribute__((aligned(16)));
+typedef struct { Early64 x; Early64 y; } Early64Pair;
+Early64Pair wrong_redeclared64(Early64Pair p);
+struct Int64Clash { long value; };
+typedef long Int64Clash;
+typedef Int64Clash Int64ClashAlias;
+typedef struct { Int64ClashAlias x; Int64ClashAlias y; } Int64ClashPair;
+Int64ClashPair wrong_int64_clash(Int64ClashPair p);
+typedef enum : long { __Int64Option = 1 } Int64Enum;
+typedef struct { Int64Enum x; Int64Enum y; } Int64EnumPair;
+Int64EnumPair wrong_int64_enum(Int64EnumPair p);
+typedef struct __attribute__((packed)) { long x; long y; } Packed64Pair;
+Packed64Pair wrong_packed64(Packed64Pair p);
+typedef struct { long x; unsigned int y; } MixedWidthPair;
+MixedWidthPair wrong_mixed_width(MixedWidthPair p);
 typedef long constint;
 typedef struct { constint x; constint y; } QualifierNamePair;
-QualifierNamePair wrong_qualifier_name(QualifierNamePair p);
+QualifierNamePair qualifier_name_pair(QualifierNamePair p);
 typedef long __attribute__int;
 typedef struct { __attribute__int x; __attribute__int y; } AttributeNamePair;
-AttributeNamePair wrong_attribute_name(AttributeNamePair p);
+AttributeNamePair attribute_name_pair(AttributeNamePair p);
 double wrong_double(double value);
 long double long_double_api(long double value);
 int wrong_bits(Bits value);
@@ -768,16 +943,41 @@ int inspect_packed(Packed *value);
           "wrong_single64";
           "wrong_triple32";
           "wrong_nested_pair";
+          "wrong_aligned_double";
+          "wrong_vector_double";
+          "wrong_const_double";
+          "wrong_packed_double";
+          "wrong_double_triple";
+          "wrong_packed_transform";
+          "wrong_aligned_transform";
+          "wrong_const_transform";
+          "wrong_mixed_transform";
+          "wrong_seven_doubles";
+          "wrong_nested_double";
+          "wrong_packed_nested_double";
+          "wrong_modified_nested_double";
+          "wrong_aligned_tag_nested";
+          "wrong_qualified_tag_nested";
+          "wrong_double_clash";
+          "wrong_redeclared_double";
+          "wrong_early_double";
           "wrong_alias_pair";
           "wrong_alias_aligned";
           "wrong_typedef_aligned";
           "wrong_enum_pair";
           "wrong_vector_alias";
           "wrong_direct_vector";
+          "wrong_const64";
+          "wrong_volatile64";
+          "wrong_aligned64";
+          "wrong_vector64";
+          "wrong_redeclared64";
+          "wrong_int64_clash";
+          "wrong_int64_enum";
+          "wrong_packed64";
+          "wrong_mixed_width";
           "f64";
           "wrong_swift";
-          "wrong_qualifier_name";
-          "wrong_attribute_name";
           "wrong_bits";
           "wrong_packed";
           "wrong_aligned";
@@ -787,11 +987,24 @@ int inspect_packed(Packed *value);
       List.iter
         (fun name ->
           assert_true
-            ("pair32 import guard: " ^ name)
+            ("aggregate import guard: " ^ name)
             (List.mem name names
-            = Haven.Ast.C_abi.supports_pair32
+            = Haven.Ast.C_abi.supports_aggregates
                 (Llvm_target.Target.default_triple ())))
-        [ "pair_argument"; "pair_result"; "pair_callback" ];
+        [
+          "pair_argument";
+          "pair_result";
+          "pair_callback";
+          "double_pair";
+          "double_alias_pair";
+          "nested_double_pairs";
+          "flat_double_quad";
+          "flat_transform";
+          "int64_pair";
+          "direct64_pair";
+          "qualifier_name_pair";
+          "attribute_name_pair";
+        ];
       assert_true "long double representation guard"
         (List.mem "long_double_api" names = long_double_supported ());
       List.iter
@@ -1074,6 +1287,7 @@ pub fn narrow(f64 x) -> float { as<float>(x) }
   run_native ~name:"narrow" ~source:narrow_source ~harness:narrow_harness ();
   run_variadic ();
   run_macros ();
+  run_clocks ();
   run_native ~header:pointer_header ~name:"pointers" ~source:pointer_source
     ~harness:pointer_harness ();
   run_native ~compiler:"clang" ~header:enum_header ~name:"enums"

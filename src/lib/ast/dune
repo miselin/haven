@@ -41,4 +41,5 @@
   llvm.target
   llvm.passbuilder
   llvm.bitwriter
+  llvm.irreader
   llvm.all_backends))
