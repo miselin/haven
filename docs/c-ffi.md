@@ -12,6 +12,7 @@ the executable.
   definitions, and direct/indirect calls: Apple AArch64 and x86 SysV extend
   at the call boundary; Linux AArch64 leaves extension to the callee.
 - Raw pointers, nested pointers, and pointer-to-pointer output parameters.
+  Pointer typedefs support arrow field access, including alias chains.
 - Fixed-array typedefs and multidimensional arrays, including nested indexing
   through array and pointer aliases such as FFTW's `fftw_complex` (`double[2]`).
   C row-major index order is preserved. Haven's array suffixes build from the
@@ -147,10 +148,11 @@ pointer-taking APIs can be imported, but by-value APIs and field access are
 unavailable. Use C accessor functions or a wrapper instead. The same applies
 to records containing unsupported field types.
 
-Ordinary C records can be used through pointers. Fields named `size`, `state`, or `map`
-are accessible even though these words are reserved elsewhere in Haven. This
-includes zlib's `z_stream` and Potrace's bitmap and curve records. On Apple AArch64,
-these exact classes also support by-value parameters and returns:
+Ordinary C records can be used through pointers. Fields named `size`, `state`,
+`map`, or `data` are accessible even though these words are reserved elsewhere
+in Haven. This includes zlib's `z_stream`, Potrace's bitmap and curve records,
+and FreeType's face and glyph records. On Apple AArch64, these exact classes
+also support by-value parameters and returns:
 
 - **Pair32:** two direct 32-bit unqualified C integer fields, with ordinary
   8-byte size and 4-byte alignment. Signed and unsigned fields may be mixed.
@@ -445,3 +447,37 @@ tracing and cleanup. Potrace owns the linked paths, segment tags, and control
 points; `potrace_state_free` releases them after drawing. Cairo objects and
 Potrace's default parameter object also use deferred cleanup. Potrace's library
 is GPL-licensed; account for its license when distributing linked applications.
+
+[`examples/ffi/freetype_cairo.hv`](../examples/ffi/freetype_cairo.hv) loads a
+scalable font with FreeType, rasterizes ASCII text at three sizes, and copies
+its eight-bit glyph coverage into Cairo alpha masks. It reads `FT_Face` and
+`FT_GlyphSlot` pointer typedefs directly, including bearings, 26.6 fixed-point
+advances, and kerning. FreeType's `FT_Generic.data` field is imported as part
+of the containing records. No C wrapper is required. With existing Homebrew
+installations:
+
+```sh
+haven examples/ffi/freetype_cairo.hv --O2 \
+  -I /opt/homebrew/opt/freetype/include/freetype2 \
+  -I /opt/homebrew/opt/cairo/include/cairo \
+  --Xl -L/opt/homebrew/opt/freetype/lib --Xl -lfreetype \
+  --Xl -L/opt/homebrew/opt/cairo/lib --Xl -lcairo \
+  -o /tmp/haven-freetype
+/tmp/haven-freetype /System/Library/Fonts/Supplemental/Baskerville.ttc \
+  /tmp/haven-freetype.png
+```
+
+Pass a readable scalable font file as the first argument; the example uses
+face zero for font collections. Adjust font and library paths on other systems.
+The optional second argument selects the 1200 × 760 PNG path; the default is
+`haven-freetype.png`. Success checks for antialiased coverage in all three text
+runs and prints the edge-pixel count. Bitmap-only fonts, missing characters,
+and formats other than top-down 256-level gray are rejected. This is an ASCII
+rasterization example, not a Unicode shaping or bidirectional text engine.
+
+FreeType owns its face and reusable glyph bitmap. Haven copies each bitmap
+before loading the next glyph, honoring FreeType's pitch and Cairo's separate
+stride. Cairo owns the mask storage; it is flushed before writing and marked
+dirty afterward. Deferred cleanup destroys each temporary mask, then the drawing
+context and output surface, then the font face and library. No managed raw lease
+is retained by either library.
