@@ -136,8 +136,10 @@ pointer-taking APIs can be imported, but by-value APIs and field access are
 unavailable. Use C accessor functions or a wrapper instead. The same applies
 to records containing unsupported field types.
 
-Ordinary C records can be used through pointers. On Apple AArch64, these exact
-classes also support by-value parameters and returns:
+Ordinary C records can be used through pointers. Fields named `size` or `state`
+are accessible even though these words are reserved elsewhere in Haven. This
+includes zlib's `z_stream` and its internal-state pointer. On Apple AArch64,
+these exact classes also support by-value parameters and returns:
 
 - **Pair32:** two direct 32-bit unqualified C integer fields, with ordinary
   8-byte size and 4-byte alignment. Signed and unsigned fields may be mixed.
@@ -259,6 +261,54 @@ completed: rows=2, total=15
 number=7 text=hello
 cancelled: rows=1, total=7
 ```
+
+[`examples/ffi/zlib.hv`](../examples/ffi/zlib.hv) compresses and decompresses
+1,024 binary bytes using zlib. The payload contains every byte value, including
+embedded NULs and high-bit bytes, and has no NUL terminator. Use existing zlib
+development headers and the library (both are included in the macOS SDK):
+
+```sh
+haven examples/ffi/zlib.hv --Xl -lz -o /tmp/haven-zlib
+/tmp/haven-zlib
+```
+
+Success exits with status zero and prints the compressed byte count, for example:
+
+```text
+round trip: 1024 -> 286 -> 1024 bytes
+rejected: short compression/output buffers, corrupt/truncated streams
+streaming: 1024 -> 286 -> 1024 bytes, 17/23-byte output windows
+```
+
+For the one-shot calls, source and restored bytes live in GC allocations; the
+compressed bytes live in an RC allocation. Typed `unsafe with ... as u8*` leases pin the GC payloads
+and retain all owners during each synchronous zlib call. zlib does not retain
+these pointers. Haven releases the leases and managed owners on early returns
+as well as success; zlib manages its internal temporary allocations.
+
+Lengths are byte counts, never C-string lengths. The example checks
+`compressBound` against a fixed allocation capacity, uses imported `uLong` and
+`uLongf` storage for C's length parameters, and passes the returned compressed
+length to `uncompress`. Before retrying a failed call it resets the destination
+capacity. It checks every restored byte and an untouched guard byte, then
+rejects undersized destinations, a corrupt header and a truncated stream.
+Allocated Haven arrays have no language-visible length or automatic bounds
+checks, so the example tracks capacities explicitly.
+
+The streaming portion uses zero-initialized `z_stream` records and the exported
+`deflateInit_` / `inflateInit_` entry points. The usual initialization names are
+C function-like macros, so the example supplies `ZLIB_VERSION` and
+`size<z_stream>` explicitly. zlib verifies this version and record size before
+initializing either stream. Compression and decompression refill small output
+windows until `Z_STREAM_END`, checking progress, totals, every restored byte and
+an untouched guard byte.
+
+These streams point into fixed stack arrays, which stay alive until their
+matching `deflateEnd` / `inflateEnd` cleanup. Each stream and its `defer` are in
+one scope, so cleanup also runs on an early return. Do not store a managed raw
+lease in a stream across calls: the synchronous lease-call contract does not
+allow C to retain that pointer. Neither portion allocates arrays from a runtime
+size.
 
 [`examples/ffi/cairo_landscape.hv`](../examples/ffi/cairo_landscape.hv) renders a
 1200 × 900 ridgeline poster to PNG using Cairo's public API. Haven computes the

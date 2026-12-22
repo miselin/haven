@@ -428,6 +428,7 @@ identifier:
 field_identifier:
   | i=identifier { i }
   | SIZE { mk_id "size" $startpos $endpos }
+  | STATE { mk_id "state" $startpos $endpos }
   ;
 
 (** TYPES **)

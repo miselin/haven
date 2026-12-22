@@ -94,7 +94,7 @@ let is_identifier s =
     | _ -> false
   with Failure _ | Invalid_argument _ -> false
 
-let is_field_identifier s = is_identifier s || s = "size"
+let is_field_identifier s = is_identifier s || s = "size" || s = "state"
 
 let store_token st tok =
   st.prev_token <- st.last_token;

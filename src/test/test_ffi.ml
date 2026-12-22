@@ -496,8 +496,8 @@ int apply(Transform transform, int value);
 int keyword_parameters(int, int p0, int type, const int *data, int _, int fvec2);
 typedef int (*Visit)(void *context, int columns, char **values, char **names);
 int visit_rows(Visit callback, void *context);
-typedef struct { unsigned char tag; int value; float fraction; } Sample;
-int check_sample(Sample *sample);
+typedef struct { unsigned char tag; int value; float fraction; void *state; } Sample;
+int check_sample(Sample *sample, unsigned long long haven_size);
 extern const int frozen_global;
 typedef const int ReadonlyInt;
 extern ReadonlyInt aliased_global;
@@ -540,9 +540,11 @@ pub impure fn sut() -> i32 {
     if visit_rows(receive, raw) != 0 { ret 8; };
   };
   if context->rows != 2 || context->total != 15 { ret 9; };
-  let mut Sample sample = { 251, 42, 1.25 };
-  if check_sample(ref sample) != 0 { ret 5; };
+  let mut Sample sample = { 251, 42, 1.25, nil };
+  if check_sample(ref sample, size<Sample>) != 0 { ret 5; };
   if sample.value != 73 { ret 6; };
+  let Sample* sample_ptr = ref sample;
+  if sample.state == nil || as<i32*>(sample_ptr->state)[0] != 42 { ret 15; };
   if frozen_global != 42 || aliased_global != -117 { ret 10; };
   if frozen_values[0] != 7 || frozen_values[1] != 251 { ret 11; };
   if fixed_global[0] != 102 { ret 12; };
@@ -563,7 +565,7 @@ extern int sut(void);
 const int frozen_global = 42;
 ReadonlyInt aliased_global = -117;
 const int frozen_values[2] = { 7, 251 };
-const Sample frozen_sample = { 251, 73, 1.25f };
+const Sample frozen_sample = { 251, 73, 1.25f, NULL };
 int counter_global = 0;
 const char *borrowed_global = "borrowed";
 char *const fixed_global = "fixed";
@@ -580,9 +582,12 @@ int visit_rows(Visit callback, void *context) {
   if (callback(context, 2, first, names) != 0) return 1;
   return callback(context, 2, second, names) != 256;
 }
-int check_sample(Sample *sample) {
-  if (sample->tag != 251 || sample->value != 42 || sample->fraction != 1.25f) return 1;
+int check_sample(Sample *sample, unsigned long long haven_size) {
+  static int state = 42;
+  if (sizeof(*sample) != haven_size || sample->tag != 251 || sample->value != 42 ||
+      sample->fraction != 1.25f || sample->state != NULL) return 1;
   sample->value = 73;
+  sample->state = &state;
   return 0;
 }
 int main(void) {
