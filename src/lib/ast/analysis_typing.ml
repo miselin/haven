@@ -1847,11 +1847,18 @@ module Typing = struct
 
   and infer_index state env _loc (index : Core.index) : expr_annotation =
     let target_ann = infer_expression state env index.value.target in
+    (* A typedef can name an array or pointer. Its surface name is not an
+       indexable type, so use the resolved shape instead. *)
+    let inferred_target =
+      match target_ann.inferred_type with
+      | Some { value = Core.CustomType _ | Core.TemplatedType _; _ } -> None
+      | inferred -> inferred
+    in
     ignore
       (infer_value_expression state env
          ~expected_type:(Some (ResolvedInt (Unsigned, 32)))
          index.value.index);
-    match (target_ann.inferred_type, target_ann.resolved_type) with
+    match (inferred_target, target_ann.resolved_type) with
     | _, Some target when Collection_types.list_element target <> None ->
         annotation_of_resolved index.loc (Collection_types.list_element target)
     | _, Some target when Collection_types.text_value target <> None ->

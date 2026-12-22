@@ -498,6 +498,10 @@ typedef int (*Visit)(void *context, int columns, char **values, char **names);
 int visit_rows(Visit callback, void *context);
 typedef struct { unsigned char tag; int value; float fraction; void *state; } Sample;
 int check_sample(Sample *sample, unsigned long long haven_size);
+typedef double Complex[2];
+typedef Complex ComplexAlias;
+typedef ComplexAlias *ComplexPointer;
+ComplexPointer mutate_complex(ComplexAlias *values);
 extern const int frozen_global;
 typedef const int ReadonlyInt;
 extern ReadonlyInt aliased_global;
@@ -553,6 +557,15 @@ pub impure fn sut() -> i32 {
   borrowed_global = fixed_global;
   let i32 pixel = 73;
   if keyword_parameters(7, -117, 5121, ref pixel, 251, 42) != 0 { ret 14; };
+  let mut ComplexAlias[3] spectrum = zero;
+  spectrum[0][0] = 16777217.0;
+  spectrum[1][1] = -1.25;
+  spectrum[2][0] = 73.0;
+  let mut ComplexPointer bins = mutate_complex(ref spectrum[0]);
+  if bins == nil || bins[1][0] != 16777218.0 || spectrum[1][1] != 2.5 ||
+      spectrum[2][0] != 73.0 { ret 16; };
+  bins[0][1] = -4.0;
+  if spectrum[0][1] != -4.0 { ret 17; };
   0
 }
 |}
@@ -589,6 +602,13 @@ int check_sample(Sample *sample, unsigned long long haven_size) {
   sample->value = 73;
   sample->state = &state;
   return 0;
+}
+ComplexPointer mutate_complex(ComplexAlias *values) {
+  if (values[0][0] != 16777217.0 || values[0][1] != 0.0 ||
+      values[1][0] != 0.0 || values[1][1] != -1.25) return NULL;
+  values[1][0] = values[0][0] + 1.0;
+  values[1][1] = 2.5;
+  return values;
 }
 int main(void) {
   int result = sut();

@@ -1,0 +1,57 @@
+// Requires FFTW's development headers and double-precision library.
+// haven examples/ffi/fftw_filter.hv -I /opt/homebrew/opt/fftw/include \
+//   --Xl -L/opt/homebrew/opt/fftw/lib --Xl -lfftw3 -o /tmp/haven-fftw-filter
+cimport "fftw3.h";
+cimport "math.h";
+cimport "stdio.h";
+
+pub impure fn main() -> i32 {
+    let mut f64[1025] input = zero;
+    let mut fftw_complex[514] spectrum = zero;
+    let mut f64[1025] output = zero;
+    input[1024] = 73.0;
+    spectrum[513][0] = 117.0;
+    spectrum[513][1] = -251.0;
+    output[1024] = 42.0;
+
+    // Plans retain these stack buffers until destruction, after the last execute.
+    let forward = fftw_plan_dft_r2c_1d(1024, ref input[0], ref spectrum[0], FFTW_ESTIMATE);
+    if forward == nil { ret 1; };
+    defer fftw_destroy_plan(forward);
+    let inverse = fftw_plan_dft_c2r_1d(1024, ref spectrum[0], ref output[0], FFTW_ESTIMATE);
+    if inverse == nil { ret 2; };
+    defer fftw_destroy_plan(inverse);
+
+    // A clean tone at bin 7 plus a higher-frequency interference tone at bin 91.
+    iter each i of 0:1023 {
+        let f64 phase = 2.0 * M_PI * as<f64>(i) / 1024.0;
+        input[i] = 0.75 * sin(7.0 * phase) + 0.2 * cos(91.0 * phase);
+    };
+    fftw_execute(forward);
+    let f64 tone = 2.0 * sqrt(spectrum[7][0] * spectrum[7][0] +
+        spectrum[7][1] * spectrum[7][1]) / 1024.0;
+    let f64 noise = 2.0 * sqrt(spectrum[91][0] * spectrum[91][0] +
+        spectrum[91][1] * spectrum[91][1]) / 1024.0;
+    if fabs(tone - 0.75) > 0.000000000001 || fabs(noise - 0.2) > 0.000000000001 { ret 3; };
+
+    // A real transform stores only 513 bins; the negative half is implicit.
+    iter each bin of 17:512 {
+        spectrum[bin][0] = 0.0;
+        spectrum[bin][1] = 0.0;
+    };
+    fftw_execute(inverse);
+    let mut f64 max_error = 0.0;
+    iter each i of 0:1023 {
+        // FFTW's inverse is unnormalized.
+        output[i] = output[i] / 1024.0;
+        let f64 clean = 0.75 * sin(2.0 * M_PI * 7.0 * as<f64>(i) / 1024.0);
+        let f64 error = fabs(output[i] - clean);
+        if error != error || error > 0.000000000001 { ret 4; };
+        if error > max_error { max_error = error; };
+    };
+    if input[1024] != 73.0 || output[1024] != 42.0 ||
+        spectrum[513][0] != 117.0 || spectrum[513][1] != -251.0 { ret 5; };
+    printf("spectrum: tone=%.6f, interference=%.6f\n", tone, noise);
+    printf("low-pass: 1024 samples, 513 bins, max error=%.3g\n", max_error);
+    0
+}
