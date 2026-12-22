@@ -15,6 +15,7 @@ the executable.
 - `char *` / `const char *` as `cstr`. Signed and unsigned character buffers
   retain their `i8*` / `u8*` types; a byte buffer is not necessarily a string.
 - C function-pointer typedefs and callbacks with scalar signatures.
+  Function parameter names may use Haven keywords without affecting imports.
 - External C globals. Top-level `const` objects import as immutable `data`,
   including qualified typedefs, arrays, and constant pointer objects. Other
   globals import as mutable `state`; `const char *` is a mutable pointer,
@@ -23,10 +24,33 @@ the executable.
   including narrow fixed-base enums, signed/unsigned 64-bit values, aliases,
   and implicit enumerators.
 - Object-like integer constant macros, including literals, macro references,
-  and integer expressions. Clang determines their values and target integer
-  types, preserving signedness and values through 64 bits. Expressions needing
-  casts, `sizeof`, enum names, or function-like expansion remain omitted, as do
-  floating-point, character, string, and pointer macros.
+  and integer expressions with C casts and `sizeof` using builtin type names,
+  header typedefs, or declared struct/union tags. Clang determines their values
+  and target integer types, preserving signedness and values through 64 bits.
+  This includes macOS
+  `CLOCKS_PER_SEC` and `INADDR_LOOPBACK`. Direct object-like ASCII string
+  literals import as `cstr` constants, including SQLite's `SQLITE_VERSION` and
+  `SQLITE_SOURCE_ID`. Clang interprets escapes and joins adjacent ordinary
+  literals, preserving control bytes. String aliases, expressions, prefixed
+  literals, invalid escapes, embedded NULs, and non-ASCII bytes remain omitted.
+  Direct finite floating-point literals also import,
+  including `math.h`'s `M_PI` and `M_E`. Clang determines their rounded values:
+  `f`/`F` suffixes retain `float`, unsuffixed literals use `f64`, and `l`/`L`
+  suffixes require the verified binary64 `long double` target described below.
+  Decimal and hexadecimal floating literals are supported, including exponents
+  and signed zero. Floating aliases, expressions, non-finite values, character
+  macros, and pointer macros remain omitted. Imported constants are immutable.
+  Tagged record sizes include opaque unions and bitfield records without
+  enabling their field access or by-value ABI. For example, macOS
+  `netinet/tcp.h`'s `TCP_MAXOLEN` imports despite using `sizeof(struct tcphdr)`.
+  Incomplete record sizes and integer expressions needing enum constants remain
+  omitted. Numeric function-like expansion is supported inside
+  object-like constants, including the integer-suffix token pasting used by
+  `INTMAX_C` and `UINTMAX_C` in standard integer limits. Pasting calls require
+  raw numeric arguments; macro-name arguments are conservatively omitted.
+  Function-like macros themselves are not Haven functions. Stringizing, general
+  identifier pasting, variadic macros, and context-dependent builtins such as
+  `__LINE__` stay excluded.
 - Variadic calls with default promotions: narrow integers become C `int`,
   and Haven `float` becomes C `double` in the variadic tail only. Promotion
   leaves an existing `f64` unchanged. Explicit C `double` parameters and
@@ -57,8 +81,9 @@ The `ffi` regression suite links generated Haven objects against actual C
 harnesses and runs at `Os`, `O0`, `O1`, `O2`, and `O3`. It checks signed and
 unsigned variadic values, floating promotion, output parameters, byte buffers,
 callbacks, narrow scalar returns in both directions, double precision,
-external globals, integer macro types and values, unsigned conversion boundaries,
-and NaN/signed-zero behavior. Run it without the slower ownership/native suites:
+external globals, integer and floating macro types and values, string macro
+bytes, unsigned conversion boundaries, and NaN/signed-zero behavior. Run it
+without the slower ownership/native suites:
 
 ```sh
 cd src
@@ -71,10 +96,16 @@ With no suite arguments, the test executable still runs every suite, as does
 ## Representation limits
 
 C `double` maps to `f64`, including callbacks, pointer buffers, and ordinary
-record fields. `long double` remains unsupported because its representation
-varies by target; declarations using it are omitted rather than guessed.
-Use an explicit C wrapper converting to/from `double` when that precision is
-adequate.
+record fields. On Apple AArch64, C `long double` also maps to `f64` after Clang
+verifies matching binary64 size, alignment, precision, and exponent range.
+This includes typedefs, callbacks in both directions, globals, arrays, and
+variadic arguments. It adds no precision beyond `double` on this target.
+For example, `sqrtl` from `math.h` accepts and returns `f64` on Apple Silicon.
+
+On other targets, `long double` remains unsupported; declarations using it
+are omitted rather than guessed. Linux AArch64 commonly uses binary128 and
+x86-64 commonly uses an 80-bit value in 16-byte storage. Use an explicit C
+wrapper converting to/from `double` when that precision is adequate.
 
 C enums import as aliases of their compatible native 8-, 16-, 32-, or 64-bit
 integer type after Clang verifies matching size and alignment. This applies to

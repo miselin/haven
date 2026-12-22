@@ -1,6 +1,11 @@
 open Test_support
 module Llvm_ir = Haven.Ast.Llvm_ir
 
+let long_double_supported () =
+  match String.split_on_char '-' (Llvm_target.Target.default_triple ()) with
+  | ("arm64" | "aarch64") :: components -> List.mem "apple" components
+  | _ -> false
+
 let variadic_source =
   {|
 pub impure fn check_args(i32 marker, *) -> i32;
@@ -78,6 +83,37 @@ let run_variadic () =
 
 let macro_header =
   {|
+#include <stdint.h>
+#include <stddef.h>
+#include <math.h>
+typedef unsigned char FfiByte;
+typedef uint64_t FfiMask;
+typedef struct { uint8_t tag; uint64_t value; } FfiLayout;
+struct FfiTagged { uint8_t tag; uint64_t value; };
+union FfiUnion { uint64_t value; uint8_t bytes[17]; };
+struct FfiOpaque { unsigned int bits : 3; uint64_t value; };
+struct FfiIncomplete;
+struct FfiContextTag { int value; };
+#define FFI_TAGGED_SIZE sizeof(struct FfiTagged)
+#define FFI_UNION_SIZE sizeof(union FfiUnion)
+#define FFI_OPAQUE_SIZE sizeof(struct FfiOpaque)
+#define FFI_RECORD_BYTES(n) (sizeof(struct FfiTagged) * (n))
+#define FFI_TAGGED_ARRAY_SIZE FFI_RECORD_BYTES(3)
+#define FFI_INCOMPLETE_SIZE sizeof(struct FfiIncomplete)
+#define FfiContextTag __LINE__
+#define FFI_CONTEXT_TAG_SIZE sizeof(struct FfiContextTag)
+#define FFI_BYTE ((FfiByte)~0U)
+#define FFI_SIGNED_BYTE ((signed char)255)
+#define FFI_CAST_MAX ((FfiMask)-1)
+#define FFI_SIZE sizeof(FfiLayout)
+#define FFI_PRIMITIVE_SIZE sizeof(unsigned long)
+#define FFI_TYPED_FUNCTION(t, v) ((t)(v))
+#define FFI_TYPED_CALL FFI_TYPED_FUNCTION(FfiMask, 0xffffffffffffffffULL)
+#define FFI_TYPED_CONTEXT ((FfiMask)__LINE__)
+#define FFI_POINTER_INTEGER ((uintptr_t)(void *)0)
+typedef int FfiContextType;
+#define FfiContextType __LINE__
+#define FFI_CONTEXT_SIZE sizeof(FfiContextType)
 #define FFI_NEG (-17)
 #define FFI_UNSIGNED 0xffffffffU
 #define FFI_LONG 2147483648L
@@ -93,11 +129,57 @@ let macro_header =
 #define FFI_REDEFINED 23
 #define FFI_REMOVED 42
 #undef FFI_REMOVED
-#define FFI_STRING "text"
+#define FFI_STRING "3.51.0"
+#define FFI_STRING_ALIAS FFI_STRING
+#define FFI_ESCAPED "line\nquote\"back\\\t\a\b\f\r\v\?\'"
+#define FFI_CONCAT "two" "parts"
+#define FFI_STRING_BYTES "\x41" "2\1013\0123\177"
+#define FFI_STRING_EMPTY "" ""
+#define FFI_STRING_NUL "\0x"
+#define FFI_STRING_NONASCII "\200"
+#define FFI_STRING_WIDE L"wide"
+#define FFI_STRING_UTF8 u8"utf8"
+#define FFI_STRING_INVALID "bad\q"
+#define FFI_STRING_EXPRESSION ("offset" + 1)
+#define FFI_STRING_CONTEXT "file: " __FILE__
 #define FFI_FLOAT 1e3
+#define FFI_FLOAT32 1.000000059604644775390626F
+#define FFI_FLOAT_HEX 0x1.0000000000001p0
+#define FFI_FLOAT_MIN 0x1p-1074
+#define FFI_NEGATIVE_ZERO -0.0f
+#define FFI_EXTENDED 1.25L
+#define FFI_FLOAT_ALIAS FFI_FLOAT
+#define FFI_FLOAT_EXPRESSION (1.0 + 2.0)
+#define FFI_NONFINITE 1e1000
 #define FFI_POINTER ((void (*)(void))-1)
 #define FFI_FUNCTION(x) ((x) + 1)
 #define FFI_CALL FFI_FUNCTION(4)
+#define FFI_COMBINE(a, b) ((a) * 3 + (b))
+#define FFI_NESTED FFI_COMBINE(FFI_CALL, FFI_NEG)
+#define FFI_U64(v) (v ## ULL)
+#define FFI_MAX FFI_U64(18446744073709551615)
+#define FFI_CONTEXT_FUNCTION(x) ((x) + __LINE__)
+#define FFI_CONTEXT_CALL FFI_CONTEXT_FUNCTION(1)
+#define FFI_JOIN(a, b) a ## b
+#define FFI_HIDDEN_CONTEXT FFI_JOIN(__LI, NE__)
+#define NE__ 2
+#define FFI_SUFFIX_PARAMETER(a, L) a ## L
+#define FFI_PASTED_CONTEXT FFI_SUFFIX_PARAMETER(__LI, NE__)
+#define __LI 1
+#define FFI_SUFFIX_NAME 7
+#define FFI_SUFFIX_NAMEL __LINE__
+#define FFI_PASTE_SUFFIX(x) x ## L
+#define FFI_PASTED_ALIAS FFI_PASTE_SUFFIX(FFI_SUFFIX_NAME)
+#define FFI_FORWARD_SUFFIX(x) FFI_PASTE_SUFFIX(x)
+#define FFI_FORWARDED_MAX FFI_FORWARD_SUFFIX(9223372036854775807)
+#define FFI_FORWARDED_ALIAS FFI_FORWARD_SUFFIX(FFI_SUFFIX_NAME)
+#define FFI_STRINGIZE(x) #x
+#define FFI_STRING_CALL FFI_STRINGIZE(1)
+#define FFI_RUNTIME_FUNCTION(x) ((x) + runtime_value())
+#define FFI_RUNTIME_CALL FFI_RUNTIME_FUNCTION(1)
+#define FFI_FUNCTION_CYCLE(x) FFI_FUNCTION_CYCLE(x)
+#define FFI_CYCLIC_CALL FFI_FUNCTION_CYCLE(1)
+#define FFI_BAD_ARITY FFI_COMBINE(1)
 #define FFI_CYCLE_A FFI_CYCLE_B
 #define FFI_CYCLE_B FFI_CYCLE_A
 #define FFI_CONTEXT __LINE__
@@ -111,7 +193,17 @@ let macro_header =
 #define new 1
 int check_constants(int neg, unsigned int flags, long wide,
                     unsigned long long maximum, long long minimum, long long boundary,
-                    int redefined, int internal);
+                    int redefined, int internal, int call, int nested,
+                    unsigned long long function_max, intmax_t standard_min,
+                    uintmax_t standard_max, ptrdiff_t difference_max);
+int check_typed_constants(unsigned char byte, signed char negative,
+                          uint64_t maximum, size_t record_size, size_t primitive_size,
+                          size_t tagged_size, size_t union_size, size_t opaque_size,
+                          size_t array_size);
+int check_strings(const char *version, const char *escaped, const char *joined,
+                  const char *bytes, const char *empty);
+int check_floating_constants(double exponent, float rounded, double hex,
+                             double tiny, float signed_zero, double pi, double e);
 |}
 
 let run_macros () =
@@ -136,11 +228,35 @@ let run_macros () =
             (not (List.mem_assoc name constants)))
         [
           "FFI_REMOVED";
-          "FFI_STRING";
-          "FFI_FLOAT";
+          "FFI_STRING_ALIAS";
+          "FFI_STRING_NUL";
+          "FFI_STRING_NONASCII";
+          "FFI_STRING_WIDE";
+          "FFI_STRING_UTF8";
+          "FFI_STRING_INVALID";
+          "FFI_STRING_EXPRESSION";
+          "FFI_STRING_CONTEXT";
+          "FFI_FLOAT_ALIAS";
+          "FFI_FLOAT_EXPRESSION";
+          "FFI_NONFINITE";
           "FFI_POINTER";
+          "FFI_POINTER_INTEGER";
+          "FFI_TYPED_CONTEXT";
+          "FFI_CONTEXT_SIZE";
+          "FFI_INCOMPLETE_SIZE";
+          "FFI_CONTEXT_TAG_SIZE";
           "FFI_FUNCTION";
-          "FFI_CALL";
+          "FFI_CONTEXT_CALL";
+          "FFI_HIDDEN_CONTEXT";
+          "FFI_PASTED_CONTEXT";
+          "FFI_PASTED_ALIAS";
+          "FFI_FORWARDED_ALIAS";
+          "FFI_STRING_CALL";
+          "FFI_RUNTIME_CALL";
+          "FFI_CYCLIC_CALL";
+          "FFI_BAD_ARITY";
+          "FFI_COMBINE";
+          "FFI_U64";
           "FFI_CYCLE_A";
           "FFI_CYCLE_B";
           "FFI_CONTEXT";
@@ -165,31 +281,142 @@ let run_macros () =
           | _ -> failwith ("missing integer macro: " ^ name))
         [
           ("FFI_NEG", Haven.Token.Signed, 32);
+          ("FFI_BYTE", Haven.Token.Unsigned, 8);
+          ("FFI_SIGNED_BYTE", Haven.Token.Signed, 8);
+          ("FFI_CAST_MAX", Haven.Token.Unsigned, 64);
+          ("FFI_TYPED_CALL", Haven.Token.Unsigned, 64);
+          ("FFI_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_PRIMITIVE_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_TAGGED_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_UNION_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_OPAQUE_SIZE", Haven.Token.Unsigned, Sys.word_size);
+          ("FFI_TAGGED_ARRAY_SIZE", Haven.Token.Unsigned, Sys.word_size);
           ("FFI_UNSIGNED", Haven.Token.Unsigned, 32);
           ("FFI_ALIAS", Haven.Token.Unsigned, 32);
           ("FFI_ULL", Haven.Token.Unsigned, 64);
           ("FFI_MIN", Haven.Token.Signed, 64);
-        ]);
+          ("FFI_CALL", Haven.Token.Signed, 32);
+          ("FFI_NESTED", Haven.Token.Signed, 32);
+          ("FFI_MAX", Haven.Token.Unsigned, 64);
+          ("FFI_FORWARDED_MAX", Haven.Token.Signed, 64);
+          ("INTMAX_MIN", Haven.Token.Signed, 64);
+          ("UINTMAX_MAX", Haven.Token.Unsigned, 64);
+          ("PTRDIFF_MAX", Haven.Token.Signed, 64);
+        ];
+      List.iter
+        (fun name ->
+          assert_true
+            ("sizeof must not expose an unsupported record: " ^ name)
+            (List.exists
+               (fun (decl : Core.top_decl) ->
+                 match decl.value with
+                 | Core.TDecl ty ->
+                     ty.value.name.value = name
+                     && ty.value.data = Core.TypeDeclForward
+                 | _ -> false)
+               pipeline.core.program.value.decls))
+        [ "FfiUnion"; "FfiOpaque" ];
+      List.iter
+        (fun name ->
+          assert_true
+            ("string macro type: " ^ name)
+            (match List.assoc_opt name constants with
+            | Some
+                { value = Core.CustomType { name = { value = "cstr"; _ } }; _ }
+              ->
+                true
+            | _ -> false))
+        [
+          "FFI_STRING";
+          "FFI_ESCAPED";
+          "FFI_CONCAT";
+          "FFI_STRING_BYTES";
+          "FFI_STRING_EMPTY";
+        ];
+      List.iter
+        (fun (name, ty) ->
+          assert_true
+            ("floating macro type: " ^ name)
+            (match List.assoc_opt name constants with
+            | Some actual -> actual.value = ty
+            | None -> false))
+        [
+          ("FFI_FLOAT", Core.F64Type);
+          ("FFI_FLOAT32", Core.FloatType);
+          ("FFI_FLOAT_HEX", Core.F64Type);
+          ("FFI_FLOAT_MIN", Core.F64Type);
+          ("FFI_NEGATIVE_ZERO", Core.FloatType);
+          ("M_PI", Core.F64Type);
+        ];
+      assert_true "long double macro follows the verified target boundary"
+        (List.mem_assoc "FFI_EXTENDED" constants = long_double_supported ());
+      write_file path
+        "cimport \"api.h\"; pub impure fn rejected() -> void { M_PI = 0.0; }";
+      let rejected = Analysis.Pipeline.run_cst (Haven.Parser.parse_file path) in
+      assert_diagnostic_category "floating macro assignment category"
+        Analysis.Semantic rejected.semantic.diagnostics;
+      assert_any_diagnostic_message_contains "floating macro assignment wording"
+        "assignment to immutable binding M_PI" rejected.semantic.diagnostics);
   run_native ~header:macro_header ~name:"macros"
     ~source:
       {|
 cimport "api.h";
 pub impure fn sut() -> i32 {
   if FFI_UNSIGNED / 2 != 2147483647 { ret 1; };
+  if FFI_FORWARDED_MAX != INTMAX_MAX { ret 2; };
+  if FFI_TYPED_CALL != FFI_CAST_MAX { ret 3; };
+  if check_strings(FFI_STRING, FFI_ESCAPED, FFI_CONCAT,
+                   FFI_STRING_BYTES, FFI_STRING_EMPTY) != 0 { ret 5; };
+  if check_floating_constants(FFI_FLOAT, FFI_FLOAT32, FFI_FLOAT_HEX,
+                              FFI_FLOAT_MIN, FFI_NEGATIVE_ZERO, M_PI, M_E) != 0 { ret 6; };
+  if check_typed_constants(FFI_BYTE, FFI_SIGNED_BYTE, FFI_CAST_MAX,
+                           FFI_SIZE, FFI_PRIMITIVE_SIZE, FFI_TAGGED_SIZE,
+                           FFI_UNION_SIZE, FFI_OPAQUE_SIZE,
+                           FFI_TAGGED_ARRAY_SIZE) != 0 { ret 4; };
   check_constants(FFI_NEG, FFI_ALIAS, FFI_LONG, FFI_ULL, FFI_MIN, FFI_BOUNDARY,
-                  FFI_REDEFINED, FFI_INTERNAL)
+                  FFI_REDEFINED, FFI_INTERNAL, FFI_CALL, FFI_NESTED, FFI_MAX,
+                  INTMAX_MIN, UINTMAX_MAX, PTRDIFF_MAX)
 }
 |}
     ~harness:
       {|
 #include "api.h"
+#include <string.h>
 extern int sut(void);
+int check_strings(const char *version, const char *escaped, const char *joined,
+                  const char *bytes, const char *empty) {
+  return memcmp(version, FFI_STRING, sizeof(FFI_STRING))
+      || memcmp(escaped, FFI_ESCAPED, sizeof(FFI_ESCAPED))
+      || memcmp(joined, FFI_CONCAT, sizeof(FFI_CONCAT))
+      || memcmp(bytes, FFI_STRING_BYTES, sizeof(FFI_STRING_BYTES))
+      || memcmp(empty, FFI_STRING_EMPTY, sizeof(FFI_STRING_EMPTY));
+}
+int check_floating_constants(double exponent, float rounded, double hex,
+                             double tiny, float signed_zero, double pi, double e) {
+  return exponent != FFI_FLOAT || rounded != FFI_FLOAT32 || hex != FFI_FLOAT_HEX
+      || tiny != FFI_FLOAT_MIN || signed_zero != 0.0f || !signbit(signed_zero)
+      || pi != M_PI || e != M_E;
+}
 int check_constants(int neg, unsigned int flags, long wide,
                     unsigned long long maximum, long long minimum, long long boundary,
-                    int redefined, int internal) {
+                    int redefined, int internal, int call, int nested,
+                    unsigned long long function_max, intmax_t standard_min,
+                    uintmax_t standard_max, ptrdiff_t difference_max) {
   return neg != FFI_NEG || flags != FFI_FLAGS || wide != FFI_LONG
       || maximum != FFI_ULL || minimum != FFI_MIN || boundary != FFI_BOUNDARY
-      || redefined != FFI_REDEFINED || internal != FFI_INTERNAL;
+      || redefined != FFI_REDEFINED || internal != FFI_INTERNAL
+      || call != FFI_CALL || nested != FFI_NESTED || function_max != FFI_MAX
+      || standard_min != INTMAX_MIN || standard_max != UINTMAX_MAX
+      || difference_max != PTRDIFF_MAX;
+}
+int check_typed_constants(unsigned char byte, signed char negative,
+                          uint64_t maximum, size_t record_size, size_t primitive_size,
+                          size_t tagged_size, size_t union_size, size_t opaque_size,
+                          size_t array_size) {
+  return byte != FFI_BYTE || negative != FFI_SIGNED_BYTE || maximum != FFI_CAST_MAX
+      || record_size != FFI_SIZE || primitive_size != FFI_PRIMITIVE_SIZE
+      || tagged_size != FFI_TAGGED_SIZE || union_size != FFI_UNION_SIZE
+      || opaque_size != FFI_OPAQUE_SIZE || array_size != FFI_TAGGED_ARRAY_SIZE;
 }
 int main(void) { return sut(); }
 |}
@@ -201,6 +428,7 @@ typedef int (*Transform)(int);
 int get_value(int **out);
 unsigned char *get_bytes(void);
 int apply(Transform transform, int value);
+int keyword_parameters(int, int p0, int type, const int *data, int _, int fvec2);
 typedef int (*Visit)(void *context, int columns, char **values, char **names);
 int visit_rows(Visit callback, void *context);
 typedef struct { unsigned char tag; int value; float fraction; } Sample;
@@ -256,6 +484,8 @@ pub impure fn sut() -> i32 {
   if frozen_sample.tag != 251 || frozen_sample.value != 73 { ret 13; };
   counter_global = frozen_global;
   borrowed_global = fixed_global;
+  let i32 pixel = 73;
+  if keyword_parameters(7, -117, 5121, ref pixel, 251, 42) != 0 { ret 14; };
   0
 }
 |}
@@ -275,6 +505,9 @@ char *const fixed_global = "fixed";
 int get_value(int **out) { static int value = 1234; *out = &value; return 0; }
 unsigned char *get_bytes(void) { static unsigned char value[] = {251, 0}; return value; }
 int apply(Transform transform, int value) { return transform(value); }
+int keyword_parameters(int unnamed, int p0, int type, const int *data, int _, int fvec2) {
+  return unnamed != 7 || p0 != -117 || type != 5121 || *data != 73 || _ != 251 || fvec2 != 42;
+}
 int visit_rows(Visit callback, void *context) {
   char *names[] = {"number", "text"};
   char *first[] = {"7", "present"};
@@ -498,7 +731,7 @@ typedef long __attribute__int;
 typedef struct { __attribute__int x; __attribute__int y; } AttributeNamePair;
 AttributeNamePair wrong_attribute_name(AttributeNamePair p);
 double wrong_double(double value);
-long double wrong_long_double(long double value);
+long double long_double_api(long double value);
 int wrong_bits(Bits value);
 int wrong_packed(Packed value);
 int wrong_aligned(Aligned value);
@@ -545,7 +778,6 @@ int inspect_packed(Packed *value);
           "wrong_swift";
           "wrong_qualifier_name";
           "wrong_attribute_name";
-          "wrong_long_double";
           "wrong_bits";
           "wrong_packed";
           "wrong_aligned";
@@ -560,6 +792,8 @@ int inspect_packed(Packed *value);
             = Haven.Ast.C_abi.supports_pair32
                 (Llvm_target.Target.default_triple ())))
         [ "pair_argument"; "pair_result"; "pair_callback" ];
+      assert_true "long double representation guard"
+        (List.mem "long_double_api" names = long_double_supported ());
       List.iter
         (fun name ->
           assert_true ("opaque pointer API lost: " ^ name) (List.mem name names))
@@ -712,6 +946,83 @@ int main(void) {
 }
 |}
 
+let run_long_double () =
+  if long_double_supported () then
+    run_native ~name:"long-double"
+      ~header:
+        {|
+typedef long double Extended;
+typedef Extended (*ExtendedCallback)(Extended);
+typedef struct { unsigned char tag; Extended values[2]; float narrow; } ExtendedRecord;
+extern Extended extended_global;
+Extended check_extended(Extended value);
+Extended apply_extended(ExtendedCallback callback, Extended value);
+int check_extended_tail(int marker, ...);
+int mutate_extended(Extended *values);
+int mutate_extended_record(ExtendedRecord *record, unsigned long long haven_size);
+|}
+      ~source:
+        {|
+cimport "api.h";
+cimport "math.h";
+fn shift_extended(Extended value) -> Extended { value + 1.0 }
+pub fn haven_extended(Extended value) -> Extended { value }
+pub impure fn relay_extended(ExtendedCallback callback, Extended value) -> Extended {
+  callback(value)
+}
+pub impure fn sut() -> i32 {
+  let Extended precise = 16777217.0;
+  if check_extended(precise) != 16777218.0 { ret 1; };
+  if apply_extended(shift_extended, precise) != 16777218.0 { ret 2; };
+  if check_extended_tail(7, precise) != 0 { ret 3; };
+  let mut Extended[2] values = { precise, -precise };
+  if mutate_extended(ref values[0]) != 0 || values[1] != 16777219.0 { ret 4; };
+  let mut ExtendedRecord record = { 251, { precise, -precise }, 1.25 };
+  if mutate_extended_record(ref record, size<ExtendedRecord>) != 0 { ret 5; };
+  if record.values[1] != 16777220.0 { ret 6; };
+  if extended_global != 16777217.0 { ret 7; };
+  extended_global = precise + 4.0;
+  if sqrtl(4.0) != 2.0 || size<Extended> != 8 { ret 8; };
+  0
+}
+|}
+      ~harness:
+        {|
+#include "api.h"
+#include <math.h>
+#include <stdarg.h>
+extern int sut(void);
+extern Extended haven_extended(Extended value);
+extern Extended relay_extended(ExtendedCallback callback, Extended value);
+Extended extended_global = 16777217.0L;
+Extended check_extended(Extended value) { return value == 16777217.0L ? value + 1.0L : 0.0L; }
+Extended apply_extended(ExtendedCallback callback, Extended value) { return callback(value); }
+int check_extended_tail(int marker, ...) {
+  va_list ap; va_start(ap, marker);
+  Extended value = va_arg(ap, Extended);
+  va_end(ap); return marker != 7 || value != 16777217.0L;
+}
+int mutate_extended(Extended *values) {
+  if (values[0] != 16777217.0L || values[1] != -16777217.0L) return 1;
+  values[1] = 16777219.0L; return 0;
+}
+int mutate_extended_record(ExtendedRecord *record, unsigned long long haven_size) {
+  if (haven_size != sizeof(*record) || record->tag != 251 ||
+      record->values[0] != 16777217.0L || record->values[1] != -16777217.0L ||
+      record->narrow != 1.25f) return 1;
+  record->values[1] = 16777220.0L; return 0;
+}
+int main(void) {
+  if (haven_extended(16777217.0L) != 16777217.0L ||
+      relay_extended(check_extended, 16777217.0L) != 16777218.0L) return 20;
+  if (!isnan(haven_extended(NAN)) || !isinf(haven_extended(INFINITY)) ||
+      !signbit(haven_extended(-0.0L)) || haven_extended(0x1p-1074L) != 0x1p-1074L) return 21;
+  int result = sut();
+  return result ? result : extended_global != 16777221.0L;
+}
+|}
+      ()
+
 let run () =
   let double_ir =
     Test_llvm_ir.emit_ir
@@ -734,6 +1045,7 @@ pub fn narrow(f64 x) -> float { as<float>(x) }
     ];
   run_native ~header:double_header ~name:"double" ~source:double_source
     ~harness:double_harness ();
+  run_long_double ();
   List.iter
     (fun (triple, expected) ->
       assert_true

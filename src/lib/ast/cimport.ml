@@ -22,6 +22,7 @@ type target_info = {
   pointer_bits : int;
   char_unsigned : bool;
   apple_arm64 : bool;
+  long_double_is_f64 : bool;
   predefined_macro_names : string list;
 }
 
@@ -247,18 +248,40 @@ let macro_definitions text =
       if not (starts_with ~prefix:"#define " line) then None
       else
         let definition = remove_prefix "#define " line in
-        match String.index_opt definition ' ' with
-        | None -> None
-        | Some index ->
-            let name = String.sub definition 0 index in
-            (* Function-like definitions have '(' immediately after the name. *)
-            if not (String.for_all c_identifier_char name) then None
-            else
-              Some
-                ( name,
-                  String.sub definition (index + 1)
-                    (String.length definition - index - 1)
-                  |> trim ))
+        let len = String.length definition in
+        let rec name_end index =
+          if index < len && c_identifier_char definition.[index] then
+            name_end (index + 1)
+          else index
+        in
+        let finish = name_end 0 in
+        let name = String.sub definition 0 finish in
+        if finish = 0 then None
+        else if finish < len && definition.[finish] = '(' then
+          Option.bind (String.index_from_opt definition finish ')')
+            (fun close ->
+              let params =
+                String.sub definition (finish + 1) (close - finish - 1) |> trim
+              in
+              let params =
+                if params = "" then []
+                else String.split_on_char ',' params |> List.map trim
+              in
+              if
+                List.exists
+                  (fun param ->
+                    param = "" || not (String.for_all c_identifier_char param))
+                  params
+              then None
+              else
+                Some
+                  ( name,
+                    ( Some params,
+                      String.sub definition (close + 1) (len - close - 1)
+                      |> trim ) ))
+        else
+          Some
+            (name, (None, String.sub definition finish (len - finish) |> trim)))
 
 let load_target_info () =
   match !target_info_cache with
@@ -277,6 +300,33 @@ let load_target_info () =
             | Some value -> int_of_string value
             | None -> failwith ("missing clang macro " ^ name)
           in
+          let apple_arm64 =
+            Option.is_some (get_macro_define "__APPLE__" lines)
+            && (Option.is_some (get_macro_define "__aarch64__" lines)
+               || Option.is_some (get_macro_define "__arm64__" lines))
+          in
+          (* Only this target's long double ABI has been validated. Equal size
+             alone would not prove its precision, range, or record alignment. *)
+          let long_double_is_f64 =
+            apple_arm64
+            &&
+            let probe =
+              run_command_capture ~prog:"clang"
+                ~args:[ "-fsyntax-only"; "-x"; "c"; "-" ]
+                ~stdin:
+                  {|_Static_assert(sizeof(double) == 8 && sizeof(long double) == 8,
+                                   "binary64 size");
+_Static_assert(_Alignof(double) == 8 && _Alignof(long double) == 8,
+               "binary64 alignment");
+_Static_assert(__FLT_RADIX__ == 2 && __DBL_MANT_DIG__ == 53 &&
+               __LDBL_MANT_DIG__ == 53 && __DBL_MIN_EXP__ == -1021 &&
+               __LDBL_MIN_EXP__ == -1021 && __DBL_MAX_EXP__ == 1024 &&
+               __LDBL_MAX_EXP__ == 1024, "binary64 precision and range");
+|}
+                ()
+            in
+            probe.status = Unix.WEXITED 0
+          in
           let info =
             {
               char_bits = find_int "__CHAR_BIT__";
@@ -285,10 +335,8 @@ let load_target_info () =
               long_bits = find_int "__SIZEOF_LONG__" * 8;
               long_long_bits = find_int "__SIZEOF_LONG_LONG__" * 8;
               pointer_bits = find_int "__SIZEOF_POINTER__" * 8;
-              apple_arm64 =
-                Option.is_some (get_macro_define "__APPLE__" lines)
-                && (Option.is_some (get_macro_define "__aarch64__" lines)
-                   || Option.is_some (get_macro_define "__arm64__" lines));
+              apple_arm64;
+              long_double_is_f64;
               char_unsigned =
                 Option.is_some (get_macro_define "__CHAR_UNSIGNED__" lines);
               predefined_macro_names =
@@ -575,6 +623,7 @@ and parse_base_type target_info text =
   | "__builtin_va_list" | "__builtin_ms_va_list" -> CPointer CVoid
   | "float" -> CFloat
   | "double" -> CDouble
+  | "long double" when target_info.long_double_is_f64 -> CDouble
   | "long double" -> CUnsupported text
   | "char" ->
       CInt
@@ -873,33 +922,14 @@ let decls_of_node target_info node_by_id enum_infos blocked_enums json =
             else
               match parse_c_type target_info ty_text with
               | CFunction (param_types, return_type, vararg) ->
-                  let param_nodes =
-                    yojson_list "inner" json
-                    |> List.filter (fun child ->
-                        String.equal (node_kind child) "ParmVarDecl")
-                  in
+                  (* C parameter names have no linkage significance and may
+                     be Haven keywords or collide with unnamed placeholders. *)
                   let params =
                     List.mapi
-                      (fun index ty ->
-                        let param_name =
-                          match List.nth_opt param_nodes index with
-                          | Some param ->
-                              let name = node_name param in
-                              if String.equal name "" then
-                                Printf.sprintf "p%d" index
-                              else name
-                          | None -> Printf.sprintf "p%d" index
-                        in
-                        (param_name, ty))
+                      (fun index ty -> (Printf.sprintf "p%d" index, ty))
                       param_types
                   in
                   if
-                    List.exists
-                      (fun (param_name, _) ->
-                        not (is_valid_identifier param_name))
-                      params
-                  then []
-                  else if
                     is_renderable_type return_type
                     && List.for_all
                          (fun (_, ty) -> is_renderable_type ty)
@@ -1294,12 +1324,50 @@ let enum_infos target_info ~nodes ~node_by_id ~include_flags ~include_source
   in
   (infos, blocked_enums)
 
-(* Admit only numeric expressions and references to other object-like numeric
-   macros. Casts, function calls, strings and context-dependent builtins are
-   deliberately excluded; Clang still checks and evaluates every candidate. *)
-let integer_macro_names definitions =
+(* Validate numeric macro dependencies before asking Clang to evaluate them.
+   In particular, context-dependent builtins must not become constants at the
+   generated probe's location. Function macros may paste integer suffixes, but
+   not construct identifiers that could hide such a dependency. Known type
+   names and record tags permit casts and sizeof; active macros still take
+   precedence. Clang can evaluate a record's size even when Haven cannot expose
+   its fields or pass it by value. *)
+let integer_macro_names ~type_names definitions =
   let definitions = List.to_seq definitions |> Hashtbl.of_seq in
   let checked = Hashtbl.create 64 in
+  let type_names =
+    [
+      "char";
+      "short";
+      "int";
+      "long";
+      "signed";
+      "unsigned";
+      "_Bool";
+      "float";
+      "double";
+      "void";
+      "const";
+      "volatile";
+      "sizeof";
+      "struct";
+      "union";
+    ]
+    @ type_names
+  in
+  let rec uses_paste active name =
+    if List.mem name active then false
+    else
+      match Hashtbl.find_opt definitions name with
+      | None -> false
+      | Some (params, text) ->
+          contains_substring text "##"
+          || text
+             |> String.map (fun ch -> if c_identifier_char ch then ch else ' ')
+             |> String.split_on_char ' '
+             |> List.exists (fun token ->
+                 (not (List.mem token (Option.value ~default:[] params)))
+                 && uses_paste (name :: active) token)
+  in
   let rec valid_macro active name =
     if List.mem name active then false
     else
@@ -1309,39 +1377,202 @@ let integer_macro_names definitions =
           let valid =
             match Hashtbl.find_opt definitions name with
             | None -> false
-            | Some text -> valid_expression (name :: active) text
+            | Some (params, text) ->
+                valid_expression (name :: active)
+                  (Option.value ~default:[] params)
+                  text
           in
           Hashtbl.replace checked name valid;
           valid
-  and valid_expression active text =
+  and valid_expression ?(literal_args = false) active params text =
     let len = String.length text in
     let rec token_end index =
       if index < len && c_identifier_char text.[index] then token_end (index + 1)
       else index
     in
-    let rec loop index =
+    let rec loop index pastable =
       if index >= len then true
       else
         match text.[index] with
-        | ' ' | '\t' | '\r' | '\n' | '(' | ')' | '+' | '-' | '*' | '/' | '%'
-        | '~' | '!' | '&' | '|' | '^' | '<' | '>' | '=' | '?' | ':' ->
-            loop (index + 1)
-        | '0' .. '9' -> loop (token_end index)
+        | ' ' | '\t' | '\r' | '\n' -> loop (index + 1) pastable
+        | '(' | ')' | '+' | '-' | '*' | '/' | '%' | '~' | '!' | '&' | '|' | '^'
+        | '<' | '>' | '=' | '?' | ':' | ',' ->
+            loop (index + 1) false
+        | '0' .. '9' -> loop (token_end index) true
         | 'a' .. 'z' | 'A' .. 'Z' | '_' ->
             let finish = token_end index in
-            valid_macro active (String.sub text index (finish - index))
-            && loop finish
+            let name = String.sub text index (finish - index) in
+            let parameter = List.mem name params in
+            let valid_reference =
+              (not literal_args)
+              && (if Hashtbl.mem definitions name then valid_macro active name
+                  else List.mem name type_names)
+              &&
+              let after = skip_spaces text finish in
+              if uses_paste [] name && after < len && text.[after] = '(' then
+                (* Pasted arguments are not macro-expanded first. Requiring raw
+                   numeric tokens prevents F(NAME) from producing NAMEL and
+                   expanding a hidden context-dependent macro. *)
+                let close = skip_balanced text after in
+                valid_expression ~literal_args:true active params
+                  (String.sub text after (close - after))
+              else true
+            in
+            (parameter || valid_reference) && loop finish parameter
+        | '#' when pastable && starts_with_at text ~index ~prefix:"##" ->
+            let start = skip_spaces text (index + 2) in
+            let finish = token_end start in
+            let suffix = String.sub text start (finish - start) in
+            (not (List.mem suffix params))
+            && List.mem
+                 (String.lowercase_ascii suffix)
+                 [ "u"; "l"; "ll"; "ul"; "lu"; "ull"; "llu" ]
+            && loop finish true
         | _ -> false
     in
-    len > 0 && loop 0
+    len > 0 && loop 0 false
   in
-  Hashtbl.to_seq_keys definitions
-  |> List.of_seq
-  |> List.filter (valid_macro [])
+  Hashtbl.to_seq definitions |> List.of_seq
+  |> List.filter_map (fun (name, (params, _)) ->
+      if Option.is_none params && valid_macro [] name then Some name else None)
   |> List.sort String.compare
 
-let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
-    ~decls =
+let direct_string_literals text =
+  let len = String.length text in
+  let rec literal index =
+    index < len && text.[index] = '"' && contents (index + 1)
+  and contents index =
+    if index >= len then false
+    else
+      match text.[index] with
+      | '"' ->
+          let next = skip_spaces text (index + 1) in
+          next = len || literal next
+      | '\\' when index + 1 < len -> (
+          match text.[index + 1] with
+          | '\\' | '"' | '\'' | '?' | 'a' | 'b' | 'f' | 'n' | 'r' | 't' | 'v'
+          | '0' .. '7'
+          | 'x' | 'u' | 'U' ->
+              contents (index + 2)
+          | _ -> false)
+      | '\\' -> false
+      | ch -> ch >= ' ' && ch <= '~' && contents (index + 1)
+  in
+  literal 0
+
+let string_literal_source target_info node =
+  match (node_kind node, qual_type node, yojson_string_opt "value" node) with
+  | "StringLiteral", Some ty, Some text
+    when starts_with ~prefix:"\"" text && ends_with ~suffix:"\"" text -> (
+      match parse_c_type target_info ty with
+      | CArray (CInt (_, 8), size) ->
+          (* Clang joins literals and normalizes C escapes. Its printed spelling
+             still needs decoding: Haven's octal and control escapes differ. *)
+          let len = String.length text in
+          let buf = Buffer.create len in
+          let rec add ch next =
+            if ch = '\000' || Char.code ch > 127 then None
+            else (
+              Buffer.add_char buf ch;
+              loop next)
+          and loop index =
+            if index = len - 1 then
+              let value = Buffer.contents buf in
+              if String.length value + 1 = size then
+                Some (Printf.sprintf "\"%s\"" (escape_string value))
+              else None
+            else if index >= len - 1 then None
+            else
+              match text.[index] with
+              | '"' -> None
+              | '\\' when index + 1 < len - 1 -> (
+                  let next = index + 2 in
+                  match text.[index + 1] with
+                  | 'a' -> add '\007' next
+                  | 'b' -> add '\008' next
+                  | 'f' -> add '\012' next
+                  | 'n' -> add '\n' next
+                  | 'r' -> add '\r' next
+                  | 't' -> add '\t' next
+                  | 'v' -> add '\011' next
+                  | ('\\' | '"' | '\'' | '?') as ch -> add ch next
+                  | '0' .. '7' ->
+                      let rec octal index digits value =
+                        if
+                          digits < 3
+                          && index < len - 1
+                          && text.[index] >= '0'
+                          && text.[index] <= '7'
+                        then
+                          octal (index + 1) (digits + 1)
+                            ((value * 8)
+                            + Char.code text.[index]
+                            - Char.code '0')
+                        else (index, value)
+                      in
+                      let next, value = octal (index + 1) 0 0 in
+                      if value > 127 then None else add (Char.chr value) next
+                  | _ -> None)
+              | '\\' -> None
+              | ch -> add ch (index + 1)
+          in
+          loop 1
+      | _ -> None)
+  | _ -> None
+
+let direct_floating_literal text =
+  let unsigned = text |> remove_prefix "-" |> remove_prefix "+" in
+  let hex = starts_with ~prefix:"0x" (String.lowercase_ascii unsigned) in
+  let has_exponent =
+    String.exists
+      (fun ch -> if hex then ch = 'p' || ch = 'P' else ch = 'e' || ch = 'E')
+      text
+  in
+  (String.contains text '.' || has_exponent)
+  &&
+  let len = String.length text in
+  let number =
+    if len > 0 && List.mem text.[len - 1] [ 'f'; 'F'; 'l'; 'L' ] then
+      String.sub text 0 (len - 1)
+    else text
+  in
+  Option.is_some (float_of_string_opt number)
+
+let rec floating_literal_value target_info node =
+  match (node_kind node, yojson_list "inner" node) with
+  | "FloatingLiteral", _ -> (
+      match (qual_type node, yojson_string_opt "value" node) with
+      | Some type_name, Some value -> (
+          match
+            (parse_c_type target_info type_name, float_of_string_opt value)
+          with
+          | ((CFloat | CDouble) as ty), Some value when Float.is_finite value ->
+              Some (ty, value)
+          | _ -> None)
+      | _ -> None)
+  | "ParenExpr", [ child ] -> floating_literal_value target_info child
+  | "UnaryOperator", [ child ] -> (
+      match yojson_string_opt "opcode" node with
+      | Some "+" -> floating_literal_value target_info child
+      | Some "-" ->
+          Option.map
+            (fun (ty, value) -> (ty, -.value))
+            (floating_literal_value target_info child)
+      | _ -> None)
+  | _ -> None
+
+let floating_value_source value =
+  (* Haven literals have no exponent syntax. Every finite binary64 value has
+     an exact decimal expansion within 1074 fractional places. *)
+  let text = Printf.sprintf "%.1074f" value in
+  let rec finish index =
+    if text.[index] = '0' && text.[index - 1] <> '.' then finish (index - 1)
+    else index + 1
+  in
+  String.sub text 0 (finish (String.length text - 1))
+
+let constant_macro_decls target_info ~type_names ~include_flags ~include_source
+    ~wrapper ~decls =
   let result =
     run_command_capture ~prog:"clang"
       ~args:([ "-dM"; "-E"; "-x"; "c" ] @ include_flags @ [ wrapper ])
@@ -1361,27 +1592,74 @@ let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
                 [ name ])
           decls
       in
+      let definitions = macro_definitions result.stdout in
+      let exported name =
+        is_valid_identifier name
+        && (not (should_skip_exported_name name))
+        && (not (List.mem name target_info.predefined_macro_names))
+        && not (List.mem name declared_names)
+      in
+      let floating_names =
+        List.filter_map
+          (fun (name, (params, value)) ->
+            if Option.is_none params && direct_floating_literal value then
+              Some name
+            else None)
+          definitions
+        |> List.filter exported
+      in
+      let string_names =
+        List.filter_map
+          (fun (name, (params, value)) ->
+            if Option.is_none params && direct_string_literals value then
+              Some name
+            else None)
+          definitions
+        |> List.filter exported
+      in
       let names =
-        integer_macro_names (macro_definitions result.stdout)
+        integer_macro_names ~type_names definitions
         |> List.filter (fun name ->
-            is_valid_identifier name
-            && (not (should_skip_exported_name name))
-            && (not (List.mem name target_info.predefined_macro_names))
-            && not (List.mem name declared_names))
+            exported name && not (List.mem name floating_names))
+        |> fun names -> names @ floating_names @ string_names
       in
       let prefix = "__haven_cimport_macro_" in
       let decode names ast =
         yojson_list "inner" ast
-        |> List.filter (fun node -> node_kind node = "EnumDecl")
-        |> List.concat_map (yojson_list "inner")
+        |> List.concat_map (fun node ->
+            match node_kind node with
+            | "EnumDecl" -> yojson_list "inner" node
+            | "VarDecl" -> [ node ]
+            | _ -> [])
         |> List.filter_map (fun node ->
             let raw_name = node_name node in
             let name = remove_prefix prefix raw_name in
             if not (starts_with ~prefix raw_name && List.mem name names) then
               None
+            else if List.mem name string_names then
+              Option.map
+                (fun value -> CConstDecl { name; ty = CString; value })
+                (match yojson_list "inner" node with
+                | [ child ] -> string_literal_source target_info child
+                | _ -> None)
+            else if node_kind node = "VarDecl" then
+              Option.map
+                (fun (ty, value) ->
+                  CConstDecl { name; ty; value = floating_value_source value })
+                (match yojson_list "inner" node with
+                | [ child ] -> floating_literal_value target_info child
+                | _ -> None)
             else
               Option.bind (constant_expression node) (fun expr ->
-                  match (qual_type expr, yojson_string_opt "value" expr) with
+                  let type_name =
+                    match yojson_member_opt "type" expr with
+                    | Some ty -> (
+                        match yojson_string_opt "desugaredQualType" ty with
+                        | Some _ as name -> name
+                        | None -> qual_type expr)
+                    | None -> None
+                  in
+                  match (type_name, yojson_string_opt "value" expr) with
                   | Some type_name, Some value -> (
                       match parse_c_type target_info type_name with
                       | CInt (_, bits) as ty when bits <= 64 ->
@@ -1397,7 +1675,20 @@ let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
             let probes =
               List.map
                 (fun name ->
-                  Printf.sprintf "enum { %s%s = (%s) };" prefix name name)
+                  if List.mem name string_names then
+                    Printf.sprintf "static const char %s%s[] = %s;" prefix name
+                      name
+                  else if List.mem name floating_names then
+                    Printf.sprintf "static const __auto_type %s%s = (%s);"
+                      prefix name name
+                  else
+                    (* Clang 18 can silently fold invalid shifts in an enum.
+                       A typed initializer also checks the expression without
+                       coercing valid full-width constants to C int. *)
+                    Printf.sprintf
+                      "static const __auto_type __haven_cimport_check_%s = (%s);\n\
+                       enum { %s%s = (%s) };"
+                      name name prefix name name)
                 names
               |> String.concat "\n"
             in
@@ -1410,6 +1701,8 @@ let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
                      "-ast-dump=json";
                      "-fsyntax-only";
                      "-Werror=gnu-folding-constant";
+                     "-Werror=shift-count-overflow";
+                     "-Werror=unknown-escape-sequence";
                      "-x";
                      "c";
                    ]
@@ -1428,7 +1721,7 @@ let integer_macro_decls target_info ~include_flags ~include_source ~wrapper
                   let right = List.filteri (fun i _ -> i >= half) names in
                   evaluate left @ evaluate right
             | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
-                failwith "clang interrupted while evaluating C integer macros")
+                failwith "clang interrupted while evaluating C macros")
       in
       evaluate names
   | Unix.WEXITED _ | Unix.WSIGNALED _ | Unix.WSTOPPED _ ->
@@ -1530,7 +1823,13 @@ let expand_header ~search_dirs ~sysroot ~current_file ~header ~loc =
                 in
                 let decls =
                   decls
-                  @ integer_macro_decls target_info
+                  @ constant_macro_decls target_info
+                      ~type_names:
+                        (nodes
+                        |> List.filter (fun node ->
+                            List.mem (node_kind node)
+                              [ "TypedefDecl"; "RecordDecl" ])
+                        |> List.map node_name)
                       ~include_flags:
                         (include_args ?sysroot search_dirs current_file)
                       ~include_source:
