@@ -241,7 +241,7 @@ and walk_statement predicate acc stmt =
         | Some t -> walk_haven_type predicate acc t
       in
       walk_expression predicate acc s.value.init_expr
-  | CompileAssert a -> walk_expression predicate acc a.value.cond
+  | Directive d -> walk_directive predicate acc d
   | Return (Some e) -> walk_expression predicate acc e
   | Return None -> acc
   | Defer e -> walk_expression predicate acc e
@@ -354,6 +354,11 @@ and walk_top_decl predicate acc decl =
   | Foreign f ->
       let acc = add_if predicate (Foreign f) acc in
       List.fold_left (walk_function_decl predicate) acc f.value.decls
+
+and walk_directive predicate acc d =
+  match d.value with
+  | DirectiveCall _ -> acc
+  | DirectiveCompileTime a -> walk_expression predicate acc a.cond
 
 let walk_program predicate acc program =
   let acc = add_if predicate (Program program) acc in
